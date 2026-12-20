@@ -1,0 +1,6 @@
+[bindings.kotlin]
+package_name = "uniffi.posmos_core"
+cdylib_name = "posmos_core"
+
+[bindings.swift]
+cdylib_name = "posmos_core"

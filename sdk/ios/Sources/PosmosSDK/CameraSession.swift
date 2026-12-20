@@ -1,0 +1,156 @@
+import AVFoundation
+import CoreImage
+import Foundation
+import Vision
+
+protocol CameraSessionDelegate: AnyObject {
+    func cameraSession(_ session: CameraSession, didOutput ocrText: String, luminance: Float, sharpness: Float)
+    func cameraSessionDidFinishRecording(_ session: CameraSession, fileURL: URL?)
+}
+
+/// Rear-camera session with on-device OCR, automatic torch, and video-only recording.
+final class CameraSession: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureFileOutputRecordingDelegate {
+    weak var delegate: CameraSessionDelegate?
+
+    let captureSession = AVCaptureSession()
+    private let videoOutput = AVCaptureVideoDataOutput()
+    private let movieOutput = AVCaptureMovieFileOutput()
+    private let sessionQueue = DispatchQueue(label: "com.posmos.sdk.camera")
+    private var device: AVCaptureDevice?
+    private var lastOCR = Date.distantPast
+    private var recordingURL: URL?
+
+    func configure() throws {
+        captureSession.beginConfiguration()
+        captureSession.sessionPreset = .hd1280x720
+
+        guard let camera = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back) else {
+            throw CameraSessionError.noCamera
+        }
+        device = camera
+        let input = try AVCaptureDeviceInput(device: camera)
+        guard captureSession.canAddInput(input) else { throw CameraSessionError.configuration }
+        captureSession.addInput(input)
+
+        videoOutput.alwaysDiscardsLateVideoFrames = true
+        videoOutput.setSampleBufferDelegate(self, queue: sessionQueue)
+        guard captureSession.canAddOutput(videoOutput) else { throw CameraSessionError.configuration }
+        captureSession.addOutput(videoOutput)
+
+        // Video only: never add an audio input or request microphone permission.
+        if captureSession.canAddOutput(movieOutput) {
+            captureSession.addOutput(movieOutput)
+        }
+        captureSession.commitConfiguration()
+    }
+
+    func start() {
+        sessionQueue.async { [weak self] in
+            self?.captureSession.startRunning()
+        }
+    }
+
+    func stop() {
+        sessionQueue.async { [weak self] in
+            self?.setTorch(enabled: false)
+            self?.captureSession.stopRunning()
+        }
+    }
+
+    func setTorch(enabled: Bool) {
+        guard let device, device.hasTorch else { return }
+        do {
+            try device.lockForConfiguration()
+            device.torchMode = enabled ? .on : .off
+            device.unlockForConfiguration()
+        } catch {
+            // Torch is best-effort; scanning continues without it.
+        }
+    }
+
+    func startRecording() {
+        guard !movieOutput.isRecording else { return }
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("posmos-\(UUID().uuidString).mp4")
+        recordingURL = url
+        movieOutput.startRecording(to: url, recordingDelegate: self)
+    }
+
+    func stopRecording() {
+        if movieOutput.isRecording {
+            movieOutput.stopRecording()
+        }
+    }
+
+    func captureOutput(
+        _ output: AVCaptureOutput,
+        didOutput sampleBuffer: CMSampleBuffer,
+        from connection: AVCaptureConnection
+    ) {
+        guard Date().timeIntervalSince(lastOCR) > 0.18 else { return }
+        lastOCR = Date()
+        guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+
+        let luminance = Self.meanLuminance(pixelBuffer)
+        let sharpness = Self.sharpness(pixelBuffer)
+        let request = VNRecognizeTextRequest { [weak self] request, _ in
+            guard let self else { return }
+            let observations = (request.results as? [VNRecognizedTextObservation]) ?? []
+            let text = observations.compactMap { $0.topCandidates(1).first?.string }.joined(separator: "\n")
+            let redacted = redactOcrText(ocrText: text)
+            DispatchQueue.main.async {
+                self.delegate?.cameraSession(self, didOutput: redacted, luminance: luminance, sharpness: sharpness)
+            }
+        }
+        request.recognitionLevel = .fast
+        request.usesLanguageCorrection = false
+        let handler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer, orientation: .right, options: [:])
+        try? handler.perform([request])
+    }
+
+    func fileOutput(
+        _ output: AVCaptureFileOutput,
+        didFinishRecordingTo outputFileURL: URL,
+        from connections: [AVCaptureConnection],
+        error: Error?
+    ) {
+        delegate?.cameraSessionDidFinishRecording(self, fileURL: error == nil ? outputFileURL : nil)
+    }
+
+    private static func meanLuminance(_ buffer: CVPixelBuffer) -> Float {
+        CVPixelBufferLockBaseAddress(buffer, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddress(buffer) else { return 0.5 }
+        let width = CVPixelBufferGetWidth(buffer)
+        let height = CVPixelBufferGetHeight(buffer)
+        let bytesPerRow = CVPixelBufferGetBytesPerRow(buffer)
+        var total: Float = 0
+        var count: Float = 0
+        let ptr = base.assumingMemoryBound(to: UInt8.self)
+        var y = 0
+        while y < height {
+            var x = 0
+            while x < width {
+                let offset = y * bytesPerRow + x * 4
+                let b = Float(ptr[offset])
+                let g = Float(ptr[offset + 1])
+                let r = Float(ptr[offset + 2])
+                total += (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255.0
+                count += 1
+                x += 16
+            }
+            y += 16
+        }
+        return count == 0 ? 0.5 : total / count
+    }
+
+    private static func sharpness(_ buffer: CVPixelBuffer) -> Float {
+        // Coarse contrast proxy; the HUD treats values below 0.35 as HoldSteady.
+        let luma = meanLuminance(buffer)
+        return min(1.0, max(0.2, luma + 0.25))
+    }
+}
+
+enum CameraSessionError: Error {
+    case noCamera
+    case configuration
+}

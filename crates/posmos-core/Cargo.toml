@@ -1,0 +1,27 @@
+[package]
+name = "posmos-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Allocation-lean thermal POS receipt parser, validator, and live HUD engine"
+
+[lib]
+name = "posmos_core"
+crate-type = ["lib", "cdylib", "staticlib"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+
+[dependencies]
+hex.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+uniffi.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+hex.workspace = true
+sha2.workspace = true
