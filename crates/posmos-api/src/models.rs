@@ -85,6 +85,10 @@ pub struct RuntimeFlags {
     pub max_receipt_age_hours: u32,
     pub video_max_bytes: u64,
     pub photo_max_bytes: u64,
+    /// When true, format-matching receipts from terminals without a
+    /// terminal record are accepted and stored (collection mode).
+    /// Defaults to false when the attribute is absent.
+    pub allow_unknown_terminals: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -111,6 +115,20 @@ pub struct ScanRecord {
     pub currency: String,
     pub scanned_at: String,
     pub outcome: ScanOutcome,
+    /// Parsed receipt fields kept for later reconciliation against
+    /// settlement reports.
+    pub date_time: String,
+    pub uti: String,
+    pub rrn: String,
+    pub auth_code: String,
+    pub response_code: String,
+    pub masked_pan_last4: Option<String>,
+    pub tsn: Option<String>,
+    pub profile_id: String,
+    /// Planned S3 key for the scan video when a video upload was offered.
+    pub video_object_key: Option<String>,
+    /// False when the terminal had no terminal record (unknown terminal).
+    pub terminal_known: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

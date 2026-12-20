@@ -28,10 +28,18 @@ fault_report_enabled = false
 max_receipt_age_hours = 24
 video_max_bytes = 26214400
 photo_max_bytes = 8388608
+allow_unknown_terminals = false
 ```
 
 `GET /v1/config` returns only `video_upload_enabled`, `fault_report_enabled`,
 and `max_receipt_age_hours`.
+
+`allow_unknown_terminals` (optional, default `false`): when `true`, a
+format-valid receipt whose `terminal_id` has no terminal record is accepted
+and stored instead of rejected. Such scans are recorded with
+`terminal_known = false` and no callback is queued. Terminals that have a
+record but are `enabled = false` are always rejected. Callbacks are only
+queued for enabled terminals that have a non-empty `webhook_url`.
 
 ### Client auth
 
@@ -60,6 +68,12 @@ Terminal lists, webhook URLs, and secrets are never returned to the SDK.
 Partition key `dedup_key`. Writes use `attribute_not_exists(dedup_key)` so the
 first accepted scan wins and later submissions return `Duplicate` with the
 original `internal_id`.
+
+Each stored scan keeps `internal_id`, `terminal_id`, `terminal_known`,
+`amount_cents`, `currency`, `scanned_at`, `outcome`, the parsed receipt fields
+(`date_time`, `uti`, `rrn`, `auth_code`, `response_code`, optional
+`masked_pan_last4` and `tsn`, `profile_id`), and `video_object_key` when a
+video upload was offered.
 
 ## Request authentication
 

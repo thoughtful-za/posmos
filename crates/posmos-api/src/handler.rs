@@ -7,12 +7,18 @@ use serde::de::DeserializeOwned;
 use uuid::Uuid;
 
 use crate::auth::{verify_request, AuthFailure};
+use crate::models::TerminalRecord;
 use crate::models::{
     CallbackMessage, ClientConfigResponse, ErrorBody, FaultRequest, FaultResponse, ScanOutcome,
     ScanRequest, ScanResponse, MAX_BODY_BYTES, PHOTO_CONTENT_TYPE, VIDEO_CONTENT_TYPE,
 };
 use crate::sanitize::{looks_like_terminal_id, reject_if_pan_present};
-use crate::store::{CallbackQueue, ConfigStore, FaultStore, MediaStore, ScanInsert, ScanStore};
+use crate::store::{
+    CallbackQueue, ConfigStore, FaultStore, MediaStore, ScanInsert, ScanStore, StoreError,
+};
+
+/// Currency recorded for scans from terminals without a terminal record.
+const UNKNOWN_TERMINAL_CURRENCY: &str = "ZAR";
 
 pub struct ApiState<C, S, F, M, Q> {
     pub config: Arc<C>,
@@ -136,10 +142,29 @@ where
             Ok(f) => f,
             Err(_) => return json_error(503, "unavailable"),
         };
-        let terminal = match self.config.terminal(&scan.terminal_id).await {
-            Ok(t) if t.enabled => t,
-            _ => return rejected(),
-        };
+        // Resolve the terminal. Unknown terminals are rejected unless the
+        // explicit collection-mode flag is enabled. A disabled terminal is
+        // always rejected. Backend errors are treated as rejection.
+        let (terminal, terminal_known, dispatch_webhook) =
+            match self.config.terminal(&scan.terminal_id).await {
+                Ok(t) if t.enabled => {
+                    let has_webhook = !t.webhook_url.trim().is_empty();
+                    (t, true, has_webhook)
+                }
+                Ok(_) => return rejected(),
+                Err(StoreError::NotFound) if flags.allow_unknown_terminals => (
+                    TerminalRecord {
+                        terminal_id: scan.terminal_id.clone(),
+                        enabled: true,
+                        webhook_url: String::new(),
+                        webhook_secret: String::new(),
+                        currency: UNKNOWN_TERMINAL_CURRENCY.to_string(),
+                    },
+                    false,
+                    false,
+                ),
+                Err(_) => return rejected(),
+            };
 
         let receipt = ParsedReceipt {
             date_time: scan.date_time.clone(),
@@ -166,6 +191,13 @@ where
 
         let scanned_at = Utc::now().to_rfc3339();
         let internal_id = Uuid::new_v4().to_string();
+        let planned_video_key = format!("scans/{internal_id}/video.mp4");
+        let video_eligible = flags.video_upload_enabled
+            && matches!(
+                (scan.video_content_type.as_deref(), scan.video_content_length),
+                (Some(ct), Some(len))
+                    if ct == VIDEO_CONTENT_TYPE && len > 0 && len <= flags.video_max_bytes
+            );
         let record = crate::models::ScanRecord {
             dedup_key: receipt.dedup_key.clone(),
             internal_id: internal_id.clone(),
@@ -174,6 +206,16 @@ where
             currency: terminal.currency.clone(),
             scanned_at: scanned_at.clone(),
             outcome: ScanOutcome::Done,
+            date_time: receipt.date_time.clone(),
+            uti: receipt.uti.clone(),
+            rrn: receipt.rrn.clone(),
+            auth_code: receipt.auth_code.clone(),
+            response_code: receipt.response_code.clone(),
+            masked_pan_last4: receipt.masked_pan_last4.clone(),
+            tsn: receipt.tsn.clone(),
+            profile_id: receipt.profile_id.clone(),
+            video_object_key: video_eligible.then(|| planned_video_key.clone()),
+            terminal_known,
         };
 
         match self.scans.put_if_absent(record).await {
@@ -186,16 +228,20 @@ where
                 },
             ),
             Ok(ScanInsert::Created(created)) => {
-                let _ = self
-                    .queue
-                    .enqueue(&CallbackMessage {
-                        internal_id: created.internal_id.clone(),
-                        amount_cents: created.amount_cents,
-                        currency: created.currency.clone(),
-                        terminal_id: created.terminal_id.clone(),
-                        scanned_at: created.scanned_at.clone(),
-                    })
-                    .await;
+                // Only dispatch a callback when the terminal has a webhook
+                // configured; otherwise the scan is simply stored.
+                if dispatch_webhook {
+                    let _ = self
+                        .queue
+                        .enqueue(&CallbackMessage {
+                            internal_id: created.internal_id.clone(),
+                            amount_cents: created.amount_cents,
+                            currency: created.currency.clone(),
+                            terminal_id: created.terminal_id.clone(),
+                            scanned_at: created.scanned_at.clone(),
+                        })
+                        .await;
+                }
 
                 let video_upload = if flags.video_upload_enabled {
                     match (
@@ -207,7 +253,7 @@ where
                                 && len > 0
                                 && len <= flags.video_max_bytes =>
                         {
-                            let key = format!("scans/{}/video.mp4", created.internal_id);
+                            let key = planned_video_key.clone();
                             self.media
                                 .presign_put(&key, ct, len, flags.video_max_bytes)
                                 .await
