@@ -36,6 +36,7 @@ impl ConfigStore for AwsConfigStore {
             max_receipt_age_hours: num_attr(&item, "max_receipt_age_hours").unwrap_or(24) as u32,
             video_max_bytes: num_attr(&item, "video_max_bytes").unwrap_or(25 * 1024 * 1024) as u64,
             photo_max_bytes: num_attr(&item, "photo_max_bytes").unwrap_or(8 * 1024 * 1024) as u64,
+            allow_unknown_terminals: bool_attr(&item, "allow_unknown_terminals").unwrap_or(false),
         })
     }
 
@@ -79,7 +80,7 @@ impl AwsScanStore {
 #[async_trait]
 impl ScanStore for AwsScanStore {
     async fn put_if_absent(&self, record: ScanRecord) -> Result<ScanInsert, StoreError> {
-        let result = self
+        let mut put = self
             .client
             .put_item()
             .table_name(&self.table)
@@ -93,6 +94,29 @@ impl ScanStore for AwsScanStore {
             .item("currency", AttributeValue::S(record.currency.clone()))
             .item("scanned_at", AttributeValue::S(record.scanned_at.clone()))
             .item("outcome", AttributeValue::S("Done".to_string()))
+            .item("date_time", AttributeValue::S(record.date_time.clone()))
+            .item("uti", AttributeValue::S(record.uti.clone()))
+            .item("rrn", AttributeValue::S(record.rrn.clone()))
+            .item("auth_code", AttributeValue::S(record.auth_code.clone()))
+            .item(
+                "response_code",
+                AttributeValue::S(record.response_code.clone()),
+            )
+            .item("profile_id", AttributeValue::S(record.profile_id.clone()))
+            .item(
+                "terminal_known",
+                AttributeValue::Bool(record.terminal_known),
+            );
+        if let Some(last4) = &record.masked_pan_last4 {
+            put = put.item("masked_pan_last4", AttributeValue::S(last4.clone()));
+        }
+        if let Some(tsn) = &record.tsn {
+            put = put.item("tsn", AttributeValue::S(tsn.clone()));
+        }
+        if let Some(key) = &record.video_object_key {
+            put = put.item("video_object_key", AttributeValue::S(key.clone()));
+        }
+        let result = put
             .condition_expression("attribute_not_exists(dedup_key)")
             .send()
             .await;
@@ -119,6 +143,19 @@ impl ScanStore for AwsScanStore {
                         currency: str_attr(&item, "currency").unwrap_or_else(|| "XXX".into()),
                         scanned_at: str_attr(&item, "scanned_at").unwrap_or_default(),
                         outcome: ScanOutcome::Duplicate,
+                        date_time: str_attr(&item, "date_time").unwrap_or_default(),
+                        uti: str_attr(&item, "uti").unwrap_or_default(),
+                        rrn: str_attr(&item, "rrn").unwrap_or_default(),
+                        auth_code: str_attr(&item, "auth_code").unwrap_or_default(),
+                        response_code: str_attr(&item, "response_code").unwrap_or_default(),
+                        masked_pan_last4: str_attr(&item, "masked_pan_last4"),
+                        tsn: str_attr(&item, "tsn"),
+                        profile_id: str_attr(&item, "profile_id").unwrap_or_default(),
+                        video_object_key: str_attr(&item, "video_object_key"),
+                        terminal_known: item
+                            .get("terminal_known")
+                            .and_then(|v| v.as_bool().ok().copied())
+                            .unwrap_or(true),
                     }))
                 } else {
                     Err(StoreError::Backend)

@@ -176,3 +176,148 @@ async fn oversized_body_is_rejected() {
     let resp = api.handle(signed("POST", "/v1/scans", &body)).await;
     assert_eq!(resp.status, 413);
 }
+
+fn unknown_terminal_body(terminal_id: &str) -> Vec<u8> {
+    let text = SYNTHETIC_RECEIPT.replace("TERM-DEMO-001", terminal_id);
+    let receipt = parse_receipt(&text).unwrap();
+    assert_eq!(receipt.terminal_id, terminal_id);
+    serde_json::to_vec(&serde_json::json!({
+        "date_time": receipt.date_time,
+        "terminal_id": receipt.terminal_id,
+        "uti": receipt.uti,
+        "rrn": receipt.rrn,
+        "auth_code": receipt.auth_code,
+        "response_code": receipt.response_code,
+        "total_amount_cents": receipt.total_amount_cents,
+        "masked_pan_last4": receipt.masked_pan_last4,
+        "tsn": receipt.tsn,
+        "dedup_key": receipt.dedup_key,
+        "profile_id": receipt.profile_id,
+        "video_content_type": "video/mp4",
+        "video_content_length": 1024
+    }))
+    .unwrap()
+}
+
+fn open_state() -> (
+    Arc<MemoryBackend>,
+    ApiState<MemoryBackend, MemoryBackend, MemoryBackend, MemoryBackend, MemoryBackend>,
+) {
+    let mut backend = MemoryBackend::demo();
+    backend.flags.allow_unknown_terminals = true;
+    let backend = Arc::new(backend);
+    let api = ApiState {
+        config: backend.clone(),
+        scans: backend.clone(),
+        faults: backend.clone(),
+        media: backend.clone(),
+        queue: backend.clone(),
+    };
+    (backend, api)
+}
+
+#[tokio::test]
+async fn unknown_terminal_with_valid_dedup_is_rejected_by_default() {
+    let (backend, api) = state();
+    let body = unknown_terminal_body("99999999");
+    let resp = api.handle(signed("POST", "/v1/scans", &body)).await;
+    let v: Value = serde_json::from_slice(&resp.body).unwrap();
+    assert_eq!(v["outcome"], "Rejected");
+    assert_eq!(backend.callback_count(), 0);
+}
+
+#[tokio::test]
+async fn unknown_terminal_accepted_when_flag_enabled_without_webhook() {
+    let (backend, api) = open_state();
+    let body = unknown_terminal_body("99999999");
+    let payload: Value = serde_json::from_slice(&body).unwrap();
+    let dedup = payload["dedup_key"].as_str().unwrap().to_string();
+
+    let first = api.handle(signed("POST", "/v1/scans", &body)).await;
+    assert_eq!(first.status, 200);
+    let v: Value = serde_json::from_slice(&first.body).unwrap();
+    assert_eq!(v["outcome"], "Done");
+    assert!(v["video_upload"]["url"].as_str().is_some());
+    assert_eq!(backend.callback_count(), 0);
+
+    let stored = backend.stored_scan(&dedup).expect("scan stored");
+    assert_eq!(stored.terminal_id, "99999999");
+    assert!(!stored.terminal_known);
+    assert_eq!(stored.currency, "ZAR");
+    assert_eq!(stored.auth_code, payload["auth_code"].as_str().unwrap());
+    assert_eq!(stored.rrn, payload["rrn"].as_str().unwrap());
+    assert_eq!(stored.date_time, payload["date_time"].as_str().unwrap());
+    assert_eq!(
+        stored.video_object_key.as_deref(),
+        Some(format!("scans/{}/video.mp4", stored.internal_id).as_str())
+    );
+
+    let second = api.handle(signed("POST", "/v1/scans", &body)).await;
+    let v2: Value = serde_json::from_slice(&second.body).unwrap();
+    assert_eq!(v2["outcome"], "Duplicate");
+    assert_eq!(v2["internal_id"], v["internal_id"]);
+    assert_eq!(backend.callback_count(), 0);
+}
+
+#[tokio::test]
+async fn unknown_terminal_invalid_format_still_rejected_when_flag_enabled() {
+    let (_b, api) = open_state();
+    let mut payload: Value = serde_json::from_slice(&unknown_terminal_body("99999999")).unwrap();
+    payload["response_code"] = Value::String("05".into());
+    let body = serde_json::to_vec(&payload).unwrap();
+    let resp = api.handle(signed("POST", "/v1/scans", &body)).await;
+    let v: Value = serde_json::from_slice(&resp.body).unwrap();
+    assert_eq!(v["outcome"], "Rejected");
+}
+
+#[tokio::test]
+async fn disabled_terminal_rejected_even_when_flag_enabled() {
+    let mut backend = MemoryBackend::demo();
+    backend.flags.allow_unknown_terminals = true;
+    backend.terminals.get_mut("TERM-DEMO-001").unwrap().enabled = false;
+    let backend = Arc::new(backend);
+    let api = ApiState {
+        config: backend.clone(),
+        scans: backend.clone(),
+        faults: backend.clone(),
+        media: backend.clone(),
+        queue: backend.clone(),
+    };
+    let body = scan_body();
+    let resp = api.handle(signed("POST", "/v1/scans", &body)).await;
+    let v: Value = serde_json::from_slice(&resp.body).unwrap();
+    assert_eq!(v["outcome"], "Rejected");
+}
+
+#[tokio::test]
+async fn known_terminal_without_webhook_is_stored_without_callback() {
+    let mut backend = MemoryBackend::demo();
+    backend
+        .terminals
+        .get_mut("TERM-DEMO-001")
+        .unwrap()
+        .webhook_url = String::new();
+    let backend = Arc::new(backend);
+    let api = ApiState {
+        config: backend.clone(),
+        scans: backend.clone(),
+        faults: backend.clone(),
+        media: backend.clone(),
+        queue: backend.clone(),
+    };
+    let body = scan_body();
+    let resp = api.handle(signed("POST", "/v1/scans", &body)).await;
+    let v: Value = serde_json::from_slice(&resp.body).unwrap();
+    assert_eq!(v["outcome"], "Done");
+    assert_eq!(backend.callback_count(), 0);
+}
+
+#[tokio::test]
+async fn known_terminal_still_dispatches_callback_when_flag_enabled() {
+    let (backend, api) = open_state();
+    let body = scan_body();
+    let resp = api.handle(signed("POST", "/v1/scans", &body)).await;
+    let v: Value = serde_json::from_slice(&resp.body).unwrap();
+    assert_eq!(v["outcome"], "Done");
+    assert_eq!(backend.callback_count(), 1);
+}

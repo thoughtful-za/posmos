@@ -40,6 +40,7 @@ impl MemoryBackend {
                 max_receipt_age_hours: 24,
                 video_max_bytes: 25 * 1024 * 1024,
                 photo_max_bytes: 8 * 1024 * 1024,
+                allow_unknown_terminals: false,
             },
             auth: AuthMaterial {
                 token_sha256_hex: crate::auth::sha256_hex("demo-client-token"),
@@ -50,6 +51,11 @@ impl MemoryBackend {
             faults: Mutex::new(Vec::new()),
             callbacks: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Test helper: fetch a stored scan by dedup key.
+    pub fn stored_scan(&self, dedup_key: &str) -> Option<ScanRecord> {
+        self.scans.lock().ok()?.get(dedup_key).cloned()
     }
 
     pub fn callback_count(&self) -> usize {
