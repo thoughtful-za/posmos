@@ -1,0 +1,2 @@
+-keep class uniffi.posmos_core.** { *; }
+-keep class com.sun.jna.** { *; }

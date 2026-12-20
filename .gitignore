@@ -1,0 +1,43 @@
+# Rust
+/target/
+**/*.rs.bk
+Cargo.lock.bak
+
+# Native / mobile build products
+**/.build/
+**/DerivedData/
+**/*.xcframework/
+**/*.framework/
+**/build/
+**/.gradle/
+**/local.properties
+sdk/android/.gradle/
+**/*.iml
+**/.idea/
+**/xcuserdata/
+**/*.apk
+**/*.aab
+**/*.ipa
+
+# UniFFI / generated native libs (rebuild with scripts)
+sdk/android/posmos-sdk/src/main/jniLibs/**/*.so
+sdk/ios/Frameworks/
+
+# Secrets and local env — never commit
+.env
+.env.*
+!.env.example
+*.pem
+*.p12
+*.mobileprovision
+secrets/
+**/aws-credentials*
+**/*credentials*.json
+
+# OS
+.DS_Store
+Thumbs.db
+
+# IDE
+.vscode/
+*.swp

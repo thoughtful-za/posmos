@@ -1,0 +1,103 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#2E2A85"/>
+      <stop offset="0.5" stop-color="#4F46E5"/>
+      <stop offset="1" stop-color="#1E1B4B"/>
+    </linearGradient>
+    <linearGradient id="paper" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FFFFFF"/>
+      <stop offset="1" stop-color="#E0E7FF"/>
+    </linearGradient>
+    <filter id="shadow" x="-30%" y="-30%" width="160%" height="160%">
+      <feDropShadow dx="0" dy="18" stdDeviation="22" flood-color="#07071A" flood-opacity="0.55"/>
+    </filter>
+    <filter id="ringGlow" x="-40%" y="-80%" width="180%" height="260%">
+      <feGaussianBlur stdDeviation="22"/>
+    </filter>
+    <radialGradient id="bgGlow" cx="0.5" cy="0.3" r="0.6">
+      <stop offset="0" stop-color="#818CF8" stop-opacity="0.68"/>
+      <stop offset="1" stop-color="#818CF8" stop-opacity="0.05"/>
+    </radialGradient>
+    <linearGradient id="arc" gradientUnits="userSpaceOnUse" x1="-100" y1="700" x2="1124" y2="700">
+      <stop offset="0" stop-color="#38BDF8"/>
+      <stop offset="0.5" stop-color="#818CF8"/>
+      <stop offset="1" stop-color="#F59E0B"/>
+    </linearGradient>
+    <linearGradient id="void" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#03050C"/>
+      <stop offset="1" stop-color="#000000"/>
+    </linearGradient>
+  <clipPath id="holeClip"><path d="M -100 1240 L -100 760 C 200 600 824 600 1124 760 L 1124 1240 Z"/></clipPath>
+  <clipPath id="tipClip"><path d="
+      M 236 150
+      L 292 100
+      L 348 150
+      L 404 100
+      L 460 150
+      L 516 100
+      L 572 150
+      L 628 100
+      L 684 150
+      L 740 100
+      L 788 150
+      L 788 380
+      C 788 560 590 600 580 860
+      L 444 860
+      C 434 600 262 560 262 400
+      Z"/></clipPath>
+    <radialGradient id="halo1" gradientUnits="userSpaceOnUse" cx="0" cy="0" r="1" gradientTransform="translate(512 1080) scale(526 389)">
+      <stop offset="0" stop-color="#7DD3FC" stop-opacity="1"/>
+      <stop offset="0.25" stop-color="#38BDF8" stop-opacity="0.99"/>
+      <stop offset="0.55" stop-color="#0EA5E9" stop-opacity="0.45"/>
+      <stop offset="0.8" stop-color="#0C4A6E" stop-opacity="0.15"/>
+      <stop offset="1" stop-color="#0EA5E9" stop-opacity="0.05"/>
+    </radialGradient>
+    <radialGradient id="haloCore" gradientUnits="userSpaceOnUse" cx="0" cy="0" r="1" gradientTransform="translate(512 1060) scale(257 224)">
+      <stop offset="0" stop-color="#E0F2FE" stop-opacity="1"/>
+      <stop offset="0.4" stop-color="#38BDF8" stop-opacity="0.68"/>
+      <stop offset="1" stop-color="#38BDF8" stop-opacity="0.05"/>
+    </radialGradient>
+    <radialGradient id="tipLight" gradientUnits="userSpaceOnUse" cx="0" cy="0" r="1" gradientTransform="translate(512 880) scale(200 170)">
+      <stop offset="0" stop-color="#38BDF8" stop-opacity="0.55"/>
+      <stop offset="0.5" stop-color="#38BDF8" stop-opacity="0.22"/>
+      <stop offset="1" stop-color="#38BDF8" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect width="1024" height="1024" fill="url(#bg)"/>
+  <rect width="1024" height="1024" fill="url(#bgGlow)"/>
+
+  <!-- giant event horizon filling the bottom, edge to edge -->
+  <path d="M -100 1240 L -100 760 C 200 600 824 600 1124 760 L 1124 1240 Z" fill="url(#void)"/>
+  <g clip-path="url(#holeClip)"><rect width="1024" height="1024" fill="url(#halo1)"/><rect width="1024" height="1024" fill="url(#haloCore)"/></g>
+
+  <!-- receipt plunging down -->
+  <g filter="url(#shadow)">
+    <path fill="url(#paper)" d="
+      M 236 150
+      L 292 100
+      L 348 150
+      L 404 100
+      L 460 150
+      L 516 100
+      L 572 150
+      L 628 100
+      L 684 150
+      L 740 100
+      L 788 150
+      L 788 380
+      C 788 560 590 600 580 860
+      L 444 860
+      C 434 600 236 560 236 380
+      Z"/>
+  </g>
+  <rect x="312" y="226" width="400" height="50" rx="25" fill="#111827"/>
+  <rect x="312" y="316" width="260" height="50" rx="25" fill="#334155"/>
+  <rect x="340" y="406" width="344" height="52" rx="26" fill="#0F172A"/>
+  <g clip-path="url(#tipClip)"><rect width="1024" height="1024" fill="url(#tipLight)" opacity="1"/></g>
+
+  <!-- blazing accretion horizon arc across full width, front lip over the tip -->
+  <path d="M -100 760 C 200 600 824 600 1124 760" fill="none" stroke="url(#arc)" stroke-width="70" opacity="0.55" filter="url(#ringGlow)"/>
+  <path d="M -100 760 C 200 600 824 600 1124 760" fill="none" stroke="url(#arc)" stroke-width="54"/>
+  <path d="M -100 728 C 200 568 824 568 1124 728" fill="none" stroke="#E0F2FE" stroke-width="8" opacity="0.55"/>
+</svg>
