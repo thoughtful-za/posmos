@@ -10,10 +10,14 @@ use serde_json::Value;
 const TOKEN: &str = "demo-client-token";
 const HMAC: &str = "demo-hmac-secret-not-for-prod";
 
-const SYNTHETIC_RECEIPT: &str = "\
+fn synthetic_receipt() -> String {
+    // Scan submission rejects receipts older than max_receipt_age_hours (24).
+    let stamp = chrono::Utc::now().format("%d/%m/%Y TIME: %H:%M:%S");
+    format!(
+        "\
 POSMOS DEMO MERCHANT
 TERMINAL ID: TERM-DEMO-001
-DATE: 20/12/2026 TIME: 10:15:32
+DATE: {stamp}
 CARD: 000000******1234
 UTI: UTI-DEMO-0001
 RRN: 123456789012
@@ -22,7 +26,9 @@ RESPONSE CODE: 00
 TSN: 000042
 TOTAL: 125.50
 APPROVED
-";
+"
+    )
+}
 
 fn state() -> (
     Arc<MemoryBackend>,
@@ -56,7 +62,7 @@ fn signed(method: &str, path: &str, body: &[u8]) -> ApiRequest {
 }
 
 fn scan_body() -> Vec<u8> {
-    let receipt = parse_receipt(SYNTHETIC_RECEIPT).unwrap();
+    let receipt = parse_receipt(&synthetic_receipt()).unwrap();
     serde_json::to_vec(&serde_json::json!({
         "date_time": receipt.date_time,
         "terminal_id": receipt.terminal_id,
@@ -178,7 +184,7 @@ async fn oversized_body_is_rejected() {
 }
 
 fn unknown_terminal_body(terminal_id: &str) -> Vec<u8> {
-    let text = SYNTHETIC_RECEIPT.replace("TERM-DEMO-001", terminal_id);
+    let text = synthetic_receipt().replace("TERM-DEMO-001", terminal_id);
     let receipt = parse_receipt(&text).unwrap();
     assert_eq!(receipt.terminal_id, terminal_id);
     serde_json::to_vec(&serde_json::json!({

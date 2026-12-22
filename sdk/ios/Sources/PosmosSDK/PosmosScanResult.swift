@@ -1,11 +1,42 @@
 import Foundation
 
 /// Completion states shown to the operator. Receipt fields are never displayed.
-public enum PosmosScanResult: Equatable, Sendable {
+public enum PosmosScanOutcome: Equatable, Sendable {
     case done
     case duplicate
     case rejected
     case failed
+}
+
+/// Result delivered to the host app when the operator taps OK.
+///
+/// `internalId` is the server-issued identifier from `POST /v1/scans`
+/// (`internal_id`). It is present for `.done` and `.duplicate`, and `nil`
+/// for `.rejected` and `.failed`. The scanner never displays `internalId`
+/// or extracted receipt fields.
+public struct PosmosScanResult: Equatable, Sendable {
+    public let outcome: PosmosScanOutcome
+    public let internalId: String?
+
+    public init(outcome: PosmosScanOutcome, internalId: String?) {
+        self.outcome = outcome
+        self.internalId = internalId
+    }
+
+    public static let failed = PosmosScanResult(outcome: .failed, internalId: nil)
+}
+
+extension ScanSubmitResponse {
+    var scanResult: PosmosScanResult {
+        let mapped: PosmosScanOutcome
+        switch outcome {
+        case "Done": mapped = .done
+        case "Duplicate": mapped = .duplicate
+        default: mapped = .rejected
+        }
+        let id = internalId.flatMap { $0.isEmpty ? nil : $0 }
+        return PosmosScanResult(outcome: mapped, internalId: id)
+    }
 }
 
 public struct PosmosPresignedPut: Decodable, Sendable {

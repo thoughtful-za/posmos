@@ -53,6 +53,10 @@ import java.util.concurrent.Executors
 /**
  * Drop-in Compose scanner. Video is recorded without audio; there is no
  * microphone permission and no on-screen torch control.
+ *
+ * [onFinished] is invoked after the operator taps OK with the scan
+ * [PosmosScanResult], including the server-issued [PosmosScanResult.internalId]
+ * when the backend returned one. The completion screen never displays that id.
  */
 @Composable
 fun PosmosScannerView(
@@ -295,12 +299,8 @@ private suspend fun submitLockedScan(
         if (response.videoUpload != null && videoFile != null) {
             ScanUploadWorker.enqueue(context, videoFile, response.videoUpload)
         }
-        when (response.outcome) {
-            "Done" -> PosmosScanResult.Done
-            "Duplicate" -> PosmosScanResult.Duplicate
-            else -> PosmosScanResult.Rejected
-        }
+        scanResultFromSubmit(response)
     } catch (_: Exception) {
-        PosmosScanResult.Failed
+        PosmosScanResult.failed()
     }
 }

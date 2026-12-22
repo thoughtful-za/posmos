@@ -9,6 +9,8 @@ public struct PosmosScannerView: View {
 
     @StateObject private var model: ScannerModel
 
+    /// `onFinished` receives the scan outcome and the server-issued `internalId`.
+    /// The completion UI still shows only Done / Duplicate / Rejected and OK.
     public init(config: PosmosScannerConfig, onFinished: @escaping (PosmosScanResult) -> Void) {
         self.config = config
         self.onFinished = onFinished
@@ -50,6 +52,8 @@ public final class PosmosScannerViewController: UIViewController {
     private let config: PosmosScannerConfig
     private let onFinished: (PosmosScanResult) -> Void
 
+    /// `onFinished` receives the scan outcome and the server-issued `internalId`.
+    /// The completion UI still shows only Done / Duplicate / Rejected and OK.
     public init(config: PosmosScannerConfig, onFinished: @escaping (PosmosScanResult) -> Void) {
         self.config = config
         self.onFinished = onFinished
@@ -202,13 +206,7 @@ final class ScannerModel: NSObject, ObservableObject, CameraSessionDelegate {
             if let ticket = response.videoUpload, let recordedVideo {
                 BackgroundUploader.shared.upload(fileURL: recordedVideo, ticket: ticket)
             }
-            let result: PosmosScanResult
-            switch response.outcome {
-            case "Done": result = .done
-            case "Duplicate": result = .duplicate
-            default: result = .rejected
-            }
-            await MainActor.run { completion = result }
+            await MainActor.run { completion = response.scanResult }
         } catch {
             await MainActor.run { completion = .failed }
         }

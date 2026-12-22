@@ -120,15 +120,15 @@ fun PosmosCompletion(
     onOk: () -> Unit,
     onReportFault: () -> Unit,
 ) {
-    val title = when (result) {
-        PosmosScanResult.Done -> "Done"
-        PosmosScanResult.Duplicate -> "Duplicate"
-        PosmosScanResult.Rejected, PosmosScanResult.Failed -> "Rejected"
+    val title = when (result.outcome) {
+        PosmosScanOutcome.Done -> "Done"
+        PosmosScanOutcome.Duplicate -> "Duplicate"
+        PosmosScanOutcome.Rejected, PosmosScanOutcome.Failed -> "Rejected"
     }
-    val color = when (result) {
-        PosmosScanResult.Done -> PosmosTheme.Success
-        PosmosScanResult.Duplicate -> PosmosTheme.Amber
-        PosmosScanResult.Rejected, PosmosScanResult.Failed -> PosmosTheme.Danger
+    val color = when (result.outcome) {
+        PosmosScanOutcome.Done -> PosmosTheme.Success
+        PosmosScanOutcome.Duplicate -> PosmosTheme.Amber
+        PosmosScanOutcome.Rejected, PosmosScanOutcome.Failed -> PosmosTheme.Danger
     }
     Column(
         modifier = Modifier
@@ -143,7 +143,7 @@ fun PosmosCompletion(
             onClick = onOk,
             colors = ButtonDefaults.buttonColors(containerColor = PosmosTheme.Indigo),
         ) { Text("OK") }
-        if (canReportFault && result == PosmosScanResult.Failed) {
+        if (canReportFault && result.outcome == PosmosScanOutcome.Failed) {
             TextButton(onClick = onReportFault) {
                 Text("Report fault", color = PosmosTheme.Amber)
             }
