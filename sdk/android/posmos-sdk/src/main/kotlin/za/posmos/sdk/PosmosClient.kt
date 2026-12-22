@@ -44,11 +44,7 @@ class PosmosClient(
             payload.put("video_content_length", videoBytes)
         }
         val json = JSONObject(send("POST", "/v1/scans", payload.toString().toByteArray()))
-        return ScanSubmitResponse(
-            outcome = json.getString("outcome"),
-            internalId = json.optString("internal_id").ifBlank { null },
-            videoUpload = json.optJSONObject("video_upload")?.toTicket(),
-        )
+        return parseScanSubmitResponse(json)
     }
 
     fun submitFault(videoBytes: Long, photoBytes: Long): FaultSubmitResponse {
@@ -109,6 +105,19 @@ data class ScanSubmitResponse(
     val internalId: String?,
     val videoUpload: PosmosPresignedPut?,
 )
+
+internal fun parseScanSubmitResponse(json: JSONObject): ScanSubmitResponse {
+    val rawId = json.opt("internal_id")
+    val internalId = when (rawId) {
+        null, JSONObject.NULL -> null
+        else -> rawId.toString().ifBlank { null }
+    }
+    return ScanSubmitResponse(
+        outcome = json.getString("outcome"),
+        internalId = internalId,
+        videoUpload = json.optJSONObject("video_upload")?.toTicket(),
+    )
+}
 
 data class FaultSubmitResponse(
     val faultId: String,

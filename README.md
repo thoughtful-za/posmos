@@ -118,7 +118,8 @@ PosmosScannerView(
         hmacSecret: hmacFromSecureStore
     )
 ) { result in
-    // result is Done, Duplicate, Rejected, or Failed
+    // result.outcome is .done, .duplicate, .rejected, or .failed
+    // result.internalId is the server-issued id for Done/Duplicate; otherwise nil
 }
 ```
 
@@ -144,7 +145,8 @@ PosmosScannerView(
         hmacSecret = hmacFromSecureStore,
     )
 ) { result ->
-    // Done / Duplicate / Rejected / Failed
+    // result.outcome is Done / Duplicate / Rejected / Failed
+    // result.internalId is the server-issued id for Done/Duplicate; otherwise null
 }
 ```
 
@@ -160,11 +162,22 @@ only.
 | `POST` | `/v1/scans` | Validate, idempotent write, optional video PUT URL |
 | `POST` | `/v1/faults` | Enabled only when `fault_report_enabled` is true |
 
-`POST /v1/scans` returns `Done`, `Duplicate`, or `Rejected` plus an
-`internal_id` used for two-stage settlement reconciliation. The callback
-worker posts signed JSON (`internal_id`, `amount_cents`, `currency`,
-`terminal_id`, `scanned_at`) to the terminal webhook. HTTP 200 or 409
-completes delivery; any other status is returned as an SQS
+`POST /v1/scans` returns JSON with:
+
+| Field | Type | Contract |
+| --- | --- | --- |
+| `outcome` | string | `"Done"`, `"Duplicate"`, or `"Rejected"` |
+| `internal_id` | string or null | UUID issued by the server. Present for `Done` and `Duplicate` (duplicates reuse the original id). `null` for `Rejected`. |
+| `video_upload` | object or null | Optional presigned PUT ticket |
+
+Host apps receive the same `internal_id` from the SDK completion callback
+as `PosmosScanResult.internalId` (`String?` on Android, `String?` on iOS).
+Client-side transport failures surface as outcome `Failed` with a null id.
+The scanner UI never displays `internal_id` or extracted receipt fields.
+
+The callback worker posts signed JSON (`internal_id`, `amount_cents`,
+`currency`, `terminal_id`, `scanned_at`) to the terminal webhook. HTTP 200
+or 409 completes delivery; any other status is returned as an SQS
 `batchItemFailures` entry so the message retries up to the DLQ.
 
 ## Self-hosting

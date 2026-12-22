@@ -25,6 +25,11 @@ let package = Package(
                 .linkedFramework("UIKit"),
                 .linkedFramework("SwiftUI")
             ]
+        ),
+        .testTarget(
+            name: "PosmosSDKTests",
+            dependencies: ["PosmosSDK"],
+            path: "Tests/PosmosSDKTests"
         )
     ]
 )

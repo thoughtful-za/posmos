@@ -105,7 +105,7 @@ struct PosmosCompletionView: View {
                 .padding(.vertical, 12)
                 .background(PosmosTheme.indigo)
                 .clipShape(Capsule())
-            if canReportFault && result == .failed {
+            if canReportFault && result.outcome == .failed {
                 Button("Report fault", action: onReportFault)
                     .foregroundStyle(PosmosTheme.amber)
             }
@@ -115,7 +115,7 @@ struct PosmosCompletionView: View {
     }
 
     private var title: String {
-        switch result {
+        switch result.outcome {
         case .done: return "Done"
         case .duplicate: return "Duplicate"
         case .rejected: return "Rejected"
@@ -124,7 +124,7 @@ struct PosmosCompletionView: View {
     }
 
     private var color: Color {
-        switch result {
+        switch result.outcome {
         case .done: return PosmosTheme.success
         case .duplicate: return PosmosTheme.amber
         case .rejected, .failed: return PosmosTheme.danger
