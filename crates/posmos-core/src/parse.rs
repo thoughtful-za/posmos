@@ -70,9 +70,9 @@ pub fn normalize_ocr(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut last_space = true;
     for ch in input.chars() {
+        // Keep the original case. UTI and RRN are matched to bank reports later.
         let mapped = match ch {
             '\u{00A0}' | '\t' | '\r' => ' ',
-            c if c.is_ascii_lowercase() => c.to_ascii_uppercase(),
             c => c,
         };
         if mapped == '\n' {
@@ -126,7 +126,8 @@ fn extract_response_code(text: &str, profile: &ReceiptProfile) -> Option<String>
     for line in text.lines() {
         let trimmed = line.trim();
         if let Some(code) = first_response_code(trimmed) {
-            if trimmed.contains("APPROVED") || trimmed.contains("DECLINED") || trimmed.len() <= 4 {
+            let upper = trimmed.to_ascii_uppercase();
+            if upper.contains("APPROVED") || upper.contains("DECLINED") || trimmed.len() <= 4 {
                 return Some(code);
             }
         }
@@ -137,9 +138,10 @@ fn extract_response_code(text: &str, profile: &ReceiptProfile) -> Option<String>
 fn extract_amount_cents(text: &str, profile: &ReceiptProfile) -> Option<i64> {
     // Prefer the last TOTAL/AMOUNT occurrence so item lines do not win.
     let mut found = None;
+    let upper = text.to_ascii_uppercase();
     for label in profile.amount_labels {
         let mut search_from = 0;
-        while let Some(rel) = text[search_from..].find(label) {
+        while let Some(rel) = upper[search_from..].find(label) {
             let idx = search_from + rel;
             if label_boundary_ok(text, idx, label.len()) {
                 let after = &text[idx + label.len()..];
@@ -150,7 +152,23 @@ fn extract_amount_cents(text: &str, profile: &ReceiptProfile) -> Option<i64> {
             search_from = idx + label.len();
         }
     }
-    found.or_else(|| parse_amount_cents(text.lines().last().unwrap_or("")))
+    found
+        .or_else(|| {
+            find_label_value(text, profile.amount_labels).and_then(|raw| parse_amount_cents(&raw))
+        })
+        .or_else(|| {
+            let last = text
+                .lines()
+                .rev()
+                .find(|line| !line.trim().is_empty())
+                .unwrap_or("");
+            let upper = last.to_ascii_uppercase();
+            if upper.contains("TOTAL") || upper.contains("AMOUNT") || last.contains('R') {
+                parse_amount_cents(last)
+            } else {
+                None
+            }
+        })
 }
 
 fn extract_masked_last4(
@@ -182,7 +200,11 @@ enum TokenKind {
 
 fn extract_token(text: &str, labels: &[&str], kind: TokenKind) -> Option<String> {
     let raw = find_label_value(text, labels)?;
-    let token = first_token(&raw)?;
+    let token = if matches!(kind, TokenKind::Uti) {
+        join_uti(&raw)?
+    } else {
+        first_token(&raw)?
+    };
     if token_valid(&token, kind) {
         Some(token)
     } else {
@@ -198,12 +220,7 @@ fn token_valid(token: &str, kind: TokenKind) -> bool {
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
         }
-        TokenKind::Uti => {
-            (4..=32).contains(&token.len())
-                && token
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        }
+        TokenKind::Uti => uti_complete(token),
         TokenKind::Rrn => {
             (6..=16).contains(&token.len()) && token.bytes().all(|b| b.is_ascii_alphanumeric())
         }
@@ -217,25 +234,181 @@ fn token_valid(token: &str, kind: TokenKind) -> bool {
 }
 
 fn find_label_value(text: &str, labels: &[&str]) -> Option<String> {
+    let raw_lines: Vec<String> = text.lines().map(|line| line.trim().to_string()).collect();
+    let lines = pair_label_columns(&raw_lines).unwrap_or(raw_lines);
+
     for label in labels {
-        let mut search_from = 0;
-        while let Some(rel) = text[search_from..].find(label) {
-            let idx = search_from + rel;
-            if label_boundary_ok(text, idx, label.len()) {
-                let after = text[idx + label.len()..].trim_start_matches([' ', ':', '#', '-', '=']);
-                let line = after.split('\n').next().unwrap_or("").trim();
-                if !line.is_empty() {
-                    return Some(line.to_string());
-                }
-                // Value may sit on the following line.
-                if let Some(next) = after.split('\n').nth(1) {
-                    let next = next.trim();
-                    if !next.is_empty() {
-                        return Some(next.to_string());
-                    }
+        for (index, line) in lines.iter().enumerate() {
+            let Some(after) = strip_label_prefix(line, label) else {
+                continue;
+            };
+            let value = after.trim_start_matches([' ', ':', '#', '-', '=']).trim();
+            if !value.is_empty() {
+                return Some(with_continuations(&lines, index, value));
+            }
+            // Value-before-label: the previous line belongs to this label when
+            // the following line is the next field's value.
+            if index > 0 {
+                let prev = &lines[index - 1];
+                if !prev.is_empty() && !line_starts_with_label(prev) {
+                    return Some(prev.clone());
                 }
             }
-            search_from = idx + label.len();
+            if let Some(next) = lines.get(index + 1) {
+                if !next.is_empty() && !line_starts_with_label(next) {
+                    return Some(with_continuations(&lines, index + 1, next));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn with_continuations(lines: &[String], index: usize, first: &str) -> String {
+    let mut value = first.to_string();
+    let mut cursor = index + 1;
+    while value.ends_with('-') {
+        let Some(next) = lines.get(cursor) else { break };
+        if next.is_empty() || line_starts_with_label(next) {
+            break;
+        }
+        value.push_str(next.trim());
+        cursor += 1;
+    }
+    value
+}
+
+fn strip_label_prefix<'a>(line: &'a str, label: &str) -> Option<&'a str> {
+    let upper = line.to_ascii_uppercase();
+    let label_upper = label.to_ascii_uppercase();
+    let idx = upper.find(&label_upper)?;
+    if !label_boundary_ok(line, idx, label.len()) {
+        return None;
+    }
+    // Labels are ASCII, so the byte offset matches the original line.
+    Some(&line[idx + label.len()..])
+}
+
+fn line_starts_with_label(line: &str) -> bool {
+    const LABELS: &[&str] = &[
+        "UNIQUE TRANSACTION ID",
+        "RETRIEVAL REFERENCE NO",
+        "RESPONSE CODE",
+        "AUTH CODE",
+        "TERMINAL ID",
+        "TERMINAL",
+        "MERCHANT",
+        "UTI",
+        "RRN",
+        "TSN",
+        "TOTAL",
+    ];
+    let upper = line.trim().to_ascii_uppercase();
+    LABELS
+        .iter()
+        .any(|label| upper.starts_with(label) && label_boundary_ok(line.trim(), 0, label.len()))
+}
+
+fn line_is_known_label(line: &str) -> bool {
+    const LABELS: &[&str] = &[
+        "UNIQUE TRANSACTION ID",
+        "RETRIEVAL REFERENCE NO",
+        "RESPONSE CODE",
+        "AUTH CODE",
+        "TERMINAL ID",
+        "TERMINAL",
+        "MERCHANT",
+        "UTI",
+        "RRN",
+        "TSN",
+        "TOTAL",
+        "DATE",
+        "TIME",
+    ];
+    let trimmed = line.trim().trim_end_matches(':').trim();
+    LABELS
+        .iter()
+        .any(|label| trimmed.eq_ignore_ascii_case(label))
+}
+
+/// When OCR lists a run of labels and then the values, pair them in order.
+fn pair_label_columns(lines: &[String]) -> Option<Vec<String>> {
+    let mut start = None;
+    for (index, line) in lines.iter().enumerate() {
+        if line_is_known_label(line) && strip_any_label_value(line).is_none() {
+            start = Some(index);
+            break;
+        }
+    }
+    let _ = start?;
+    let mut joined = lines.to_vec();
+    let mut index = 0;
+    while index < joined.len() {
+        while joined[index].ends_with('-') && index + 1 < joined.len() {
+            let next = joined[index + 1].clone();
+            if next.is_empty() || line_is_known_label(&next) {
+                break;
+            }
+            joined[index].push_str(next.trim());
+            joined.remove(index + 1);
+        }
+        index += 1;
+    }
+    let lines = joined.as_slice();
+    let start = lines
+        .iter()
+        .position(|line| line_is_known_label(line) && strip_any_label_value(line).is_none())?;
+    let mut labels = Vec::new();
+    let mut cursor = start;
+    while cursor < lines.len()
+        && line_is_known_label(&lines[cursor])
+        && strip_any_label_value(&lines[cursor]).is_none()
+    {
+        labels.push(lines[cursor].trim_end_matches(':').trim().to_string());
+        cursor += 1;
+    }
+    if labels.len() < 3 {
+        return None;
+    }
+    let values: Vec<String> = lines[cursor..]
+        .iter()
+        .filter(|line| !line.is_empty() && !line_is_known_label(line))
+        .cloned()
+        .collect();
+    if values.len() < labels.len() {
+        return None;
+    }
+    let mut rewritten = lines[..start].to_vec();
+    for (label, value) in labels.iter().zip(values.iter()) {
+        rewritten.push(format!("{label}: {value}"));
+    }
+    // Keep leftover value lines, including a wrapped UTI continuation.
+    rewritten.extend(values.iter().skip(labels.len()).cloned());
+    rewritten.extend(
+        lines[cursor..]
+            .iter()
+            .filter(|line| line_is_known_label(line))
+            .cloned(),
+    );
+    Some(rewritten)
+}
+
+fn strip_any_label_value(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    let upper = trimmed.to_ascii_uppercase();
+    for label in [
+        "TERMINAL",
+        "UTI",
+        "RRN",
+        "AUTH CODE",
+        "RESPONSE CODE",
+        "TOTAL",
+    ] {
+        if let Some(rest) = upper.strip_prefix(label) {
+            let value = rest.trim_start_matches([' ', ':', '#']).trim();
+            if !value.is_empty() {
+                return Some(value.to_string());
+            }
         }
     }
     None
@@ -261,15 +434,43 @@ fn first_token(raw: &str) -> Option<String> {
     }
 }
 
+fn join_uti(raw: &str) -> Option<String> {
+    let token = first_token(raw)?;
+    if token.ends_with('-') || truncated_uuid(&token) {
+        return None;
+    }
+    Some(token)
+}
+
+fn uti_complete(token: &str) -> bool {
+    if token.ends_with('-') || truncated_uuid(token) {
+        return false;
+    }
+    (4..=36).contains(&token.len())
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+fn truncated_uuid(token: &str) -> bool {
+    let hexish = token.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-');
+    let groups = token.split('-').count();
+    hexish && groups >= 3 && token.len() != 36
+}
+
 fn first_response_code(raw: &str) -> Option<String> {
-    let bytes = raw.as_bytes();
+    let mapped: String = raw
+        .chars()
+        .map(|ch| if ch == 'O' || ch == 'o' { '0' } else { ch })
+        .collect();
+    let bytes = mapped.as_bytes();
     let mut i = 0;
     while i + 1 < bytes.len() {
         if bytes[i].is_ascii_digit() && bytes[i + 1].is_ascii_digit() {
             let before_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
             let after_ok = i + 2 >= bytes.len() || !bytes[i + 2].is_ascii_alphanumeric();
             if before_ok && after_ok {
-                return Some(raw[i..i + 2].to_string());
+                return Some(mapped[i..i + 2].to_string());
             }
         }
         i += 1;
@@ -281,6 +482,11 @@ pub fn parse_amount_cents(raw: &str) -> Option<i64> {
     let mut seen_digit = false;
     let mut number = String::new();
     for ch in raw.chars() {
+        let ch = if (ch == 'O' || ch == 'o') && seen_digit {
+            '0'
+        } else {
+            ch
+        };
         if ch.is_ascii_digit() {
             number.push(ch);
             seen_digit = true;

@@ -253,16 +253,32 @@ private fun processFrame(
     val luminance = meanLuminance(image)
     recognizer.process(input)
         .addOnSuccessListener { text ->
-            val redacted = redactOcrText(text.text)
+            val fragments = text.textBlocks.flatMap { block ->
+                block.lines.mapNotNull { line ->
+                    val box = line.boundingBox ?: return@mapNotNull null
+                    val width = image.width.coerceAtLeast(1).toFloat()
+                    val height = image.height.coerceAtLeast(1).toFloat()
+                    OcrFragment(
+                        text = line.text,
+                        left = box.left / width,
+                        top = box.top / height,
+                        right = box.right / width,
+                        bottom = box.bottom / height,
+                    )
+                }
+            }
+            val rebuilt = if (fragments.isEmpty()) text.text else rebuildRows(fragments)
+            val redacted = redactOcrText(rebuilt)
+            val box = brightReceiptBox(image)
             val state = runCatching {
                 engine.processFrame(
                     ScanFrameInput(
                         ocrText = redacted,
                         meanLuminance = luminance,
-                        receiptLeft = 0.22f,
-                        receiptTop = 0.18f,
-                        receiptRight = 0.78f,
-                        receiptBottom = 0.86f,
+                        receiptLeft = box?.get(0) ?: 0f,
+                        receiptTop = box?.get(1) ?: 0f,
+                        receiptRight = box?.get(2) ?: 0f,
+                        receiptBottom = box?.get(3) ?: 0f,
                         curlScore = 0.1f,
                         sharpness = 0.8f,
                     ),
@@ -271,6 +287,43 @@ private fun processFrame(
             if (state != null) onState(state)
         }
         .addOnCompleteListener { image.close() }
+}
+
+/** Bright slip against a darker surround. Null when no compact region is found. */
+private fun brightReceiptBox(image: ImageProxy): FloatArray? {
+    val plane = image.planes.firstOrNull() ?: return null
+    val buffer = plane.buffer
+    val width = image.width
+    val height = image.height
+    val rowStride = plane.rowStride
+    var minX = width
+    var minY = height
+    var maxX = 0
+    var maxY = 0
+    var hits = 0
+    var y = 0
+    while (y < height) {
+        var x = 0
+        while (x < width) {
+            val value = buffer.get(y * rowStride + x).toInt() and 0xFF
+            if (value > 170) {
+                if (x < minX) minX = x
+                if (y < minY) minY = y
+                if (x > maxX) maxX = x
+                if (y > maxY) maxY = y
+                hits++
+            }
+            x += 8
+        }
+        y += 8
+    }
+    if (hits < 30 || maxX <= minX || maxY <= minY) return null
+    return floatArrayOf(
+        minX / width.toFloat(),
+        minY / height.toFloat(),
+        maxX / width.toFloat(),
+        maxY / height.toFloat(),
+    )
 }
 
 private fun meanLuminance(image: ImageProxy): Float {

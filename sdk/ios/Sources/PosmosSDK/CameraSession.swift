@@ -4,8 +4,15 @@ import Foundation
 import Vision
 
 protocol CameraSessionDelegate: AnyObject {
-    func cameraSession(_ session: CameraSession, didOutput ocrText: String, luminance: Float, sharpness: Float)
+    func cameraSession(
+        _ session: CameraSession,
+        didOutput ocrText: String,
+        luminance: Float,
+        sharpness: Float,
+        receiptBox: CGRect?
+    )
     func cameraSessionDidFinishRecording(_ session: CameraSession, fileURL: URL?)
+    func cameraSession(_ session: CameraSession, recordingChanged isRecording: Bool)
 }
 
 /// Rear-camera session with on-device OCR, automatic torch, and video-only recording.
@@ -22,12 +29,18 @@ final class CameraSession: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
 
     func configure() throws {
         captureSession.beginConfiguration()
-        captureSession.sessionPreset = .hd1280x720
+        // 1080p keeps small thermal print readable. OCR itself is throttled below.
+        captureSession.sessionPreset = captureSession.canSetSessionPreset(.hd1920x1080) ? .hd1920x1080 : .hd1280x720
 
         guard let camera = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back) else {
             throw CameraSessionError.noCamera
         }
         device = camera
+        if camera.isFocusModeSupported(.continuousAutoFocus) {
+            try? camera.lockForConfiguration()
+            camera.focusMode = .continuousAutoFocus
+            camera.unlockForConfiguration()
+        }
         let input = try AVCaptureDeviceInput(device: camera)
         guard captureSession.canAddInput(input) else { throw CameraSessionError.configuration }
         captureSession.addInput(input)
@@ -114,6 +127,10 @@ final class CameraSession: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("posmos-\(UUID().uuidString).mp4")
         recordingURL = url
         movieOutput.startRecording(to: url, recordingDelegate: self)
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.delegate?.cameraSession(self, recordingChanged: true)
+        }
     }
 
     func captureOutput(
@@ -121,22 +138,31 @@ final class CameraSession: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
         didOutput sampleBuffer: CMSampleBuffer,
         from connection: AVCaptureConnection
     ) {
-        guard Date().timeIntervalSince(lastOCR) > 0.18 else { return }
+        // Accurate recognition is slower, so sample about three frames a second.
+        guard Date().timeIntervalSince(lastOCR) > 0.35 else { return }
         lastOCR = Date()
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
 
         let luminance = Self.meanLuminance(pixelBuffer)
         let sharpness = Self.sharpness(pixelBuffer)
+        let receiptBox = Self.detectReceiptBox(pixelBuffer)
         let request = VNRecognizeTextRequest { [weak self] request, _ in
             guard let self else { return }
             let observations = (request.results as? [VNRecognizedTextObservation]) ?? []
-            let text = observations.compactMap { $0.topCandidates(1).first?.string }.joined(separator: "\n")
+            let text = OcrRows.rebuild(observations)
             let redacted = redactOcrText(ocrText: text)
             DispatchQueue.main.async {
-                self.delegate?.cameraSession(self, didOutput: redacted, luminance: luminance, sharpness: sharpness)
+                self.delegate?.cameraSession(
+                    self,
+                    didOutput: redacted,
+                    luminance: luminance,
+                    sharpness: sharpness,
+                    receiptBox: receiptBox
+                )
             }
         }
-        request.recognitionLevel = .fast
+        // Small print on a slip or a monitor needs accurate recognition.
+        request.recognitionLevel = .accurate
         request.usesLanguageCorrection = false
         let handler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer, orientation: .right, options: [:])
         try? handler.perform([request])
@@ -148,7 +174,26 @@ final class CameraSession: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
         from connections: [AVCaptureConnection],
         error: Error?
     ) {
-        delegate?.cameraSessionDidFinishRecording(self, fileURL: error == nil ? outputFileURL : nil)
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.delegate?.cameraSession(self, recordingChanged: false)
+            self.delegate?.cameraSessionDidFinishRecording(self, fileURL: error == nil ? outputFileURL : nil)
+        }
+    }
+
+    /// Vision rectangle detection. Nil means the caller should keep the centred guide.
+    private static func detectReceiptBox(_ pixelBuffer: CVPixelBuffer) -> CGRect? {
+        let request = VNDetectRectanglesRequest()
+        request.maximumObservations = 1
+        request.minimumConfidence = 0.6
+        request.minimumAspectRatio = 0.2
+        request.quadratureTolerance = 25
+        let handler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer, orientation: .right, options: [:])
+        try? handler.perform([request])
+        guard let rect = (request.results)?.first else { return nil }
+        // Vision origin is bottom-left. HUD and the core use top-left.
+        let box = rect.boundingBox
+        return CGRect(x: box.minX, y: 1 - box.maxY, width: box.width, height: box.height)
     }
 
     private static func meanLuminance(_ buffer: CVPixelBuffer) -> Float {

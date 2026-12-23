@@ -98,16 +98,18 @@ fn partial_ocr_does_not_lock() {
 fn first_lock_hides_prompt_and_full_lock_reaches_100() {
     let engine = HudEngine::new();
     let first = engine.process_frame(frame(SYNTHETIC_RECEIPT)).unwrap();
-    // First frame starts stability counters but does not lock yet.
+    // Agreement is required across frames before a field locks.
     assert_eq!(first.prompt, "Point at till receipt");
-
     let second = engine.process_frame(frame(SYNTHETIC_RECEIPT)).unwrap();
-    assert!(second.field_locks.terminal_id);
-    assert!(second.prompt.is_empty());
-    assert_eq!(second.lock_percent, 100);
-    assert!(second.receipt_locked);
-    assert_eq!(second.guidance, GuidanceArrow::Locked);
-    assert!(second.parsed_receipt.is_some());
+    assert!(!second.receipt_locked);
+
+    let third = engine.process_frame(frame(SYNTHETIC_RECEIPT)).unwrap();
+    assert!(third.field_locks.terminal_id);
+    assert!(third.prompt.is_empty());
+    assert_eq!(third.lock_percent, 100);
+    assert!(third.receipt_locked);
+    assert_eq!(third.guidance, GuidanceArrow::Locked);
+    assert!(third.parsed_receipt.is_some());
 }
 
 #[test]
@@ -162,4 +164,145 @@ fn rejects_nul_bytes() {
     let mut raw = SYNTHETIC_RECEIPT.to_string();
     raw.push('\0');
     assert!(parse_receipt(&raw).is_err());
+}
+
+const CARD_SLIP: &str = "\
+EXAMPLE PTY LTD
+18-12-2026            23:32:10
+Terminal:          12345678
+UTI:
+11b5b3d2-7c4f-4aed-9461-
+95b14c5dac36
+RRN:           04AbCd001005
+Auth Code:           123456
+Response Code:           00
+Total:             R 300.00
+";
+
+#[test]
+fn joins_wrapped_uti_and_preserves_case() {
+    let receipt = parse_receipt(CARD_SLIP).expect("wrapped uti");
+    assert_eq!(receipt.uti, "11b5b3d2-7c4f-4aed-9461-95b14c5dac36");
+    assert_eq!(receipt.rrn, "04AbCd001005");
+    assert_eq!(receipt.terminal_id, "12345678");
+    assert_eq!(receipt.response_code, "00");
+    assert_eq!(receipt.total_amount_cents, 30000);
+}
+
+#[test]
+fn accepts_full_uti_on_one_line() {
+    let text = CARD_SLIP.replace(
+        "11b5b3d2-7c4f-4aed-9461-\n95b14c5dac36",
+        "11b5b3d2-7c4f-4aed-9461-95b14c5dac36",
+    );
+    let receipt = parse_receipt(&text).expect("full uti");
+    assert_eq!(receipt.uti, "11b5b3d2-7c4f-4aed-9461-95b14c5dac36");
+}
+
+#[test]
+fn rejects_truncated_uti() {
+    let text = CARD_SLIP.replace("95b14c5dac36\n", "");
+    assert!(parse_receipt(&text).is_err());
+}
+
+#[test]
+fn reads_response_code_ocr_letter_o() {
+    let text = CARD_SLIP.replace("Response Code:           00", "Response Code:           OO");
+    let receipt = parse_receipt(&text).expect("oo");
+    assert_eq!(receipt.response_code, "00");
+}
+
+#[test]
+fn reads_labels_then_values() {
+    let text = "\
+18-12-2026 23:32:10
+Terminal:
+UTI:
+RRN:
+Auth Code:
+Response Code:
+Total:
+12345678
+11b5b3d2-7c4f-4aed-9461-95b14c5dac36
+04AbCd001005
+123456
+00
+R 300.00
+";
+    let receipt = parse_receipt(text).expect("column order");
+    assert_eq!(receipt.terminal_id, "12345678");
+    assert_eq!(receipt.uti, "11b5b3d2-7c4f-4aed-9461-95b14c5dac36");
+    assert_eq!(receipt.rrn, "04AbCd001005");
+    assert_eq!(receipt.auth_code, "123456");
+}
+
+#[test]
+fn reads_value_before_label() {
+    let text = "\
+18-12-2026 23:32:10
+12345678
+Terminal:
+11b5b3d2-7c4f-4aed-9461-95b14c5dac36
+UTI:
+04AbCd001005
+RRN:
+123456
+Auth Code:
+00
+Response Code:
+R 300.00
+Total:
+";
+    let receipt =
+        parse_receipt(text).unwrap_or_else(|err| panic!("value before label: {err:?} text parse"));
+    assert_eq!(receipt.rrn, "04AbCd001005");
+    assert_eq!(receipt.terminal_id, "12345678");
+    assert_eq!(receipt.auth_code, "123456");
+}
+
+fn lock(engine: &HudEngine, ocr: &str) -> posmos_core::ScanFrameState {
+    let mut state = engine.process_frame(frame(ocr)).unwrap();
+    for _ in 0..2 {
+        state = engine.process_frame(frame(ocr)).unwrap();
+    }
+    state
+}
+
+#[test]
+fn missed_frame_keeps_confirmed_locks() {
+    let engine = HudEngine::new();
+    let locked = lock(&engine, CARD_SLIP);
+    assert!(locked.receipt_locked);
+    let missed = engine.process_frame(frame("Terminal: 12345678")).unwrap();
+    assert!(missed.field_locks.rrn, "rrn lock dropped");
+    assert!(missed.field_locks.uti, "uti lock dropped");
+    assert!(
+        missed.receipt_locked,
+        "receipt unlocked after one partial frame locks={:?} parsed={}",
+        missed.field_locks,
+        missed.parsed_receipt.is_some()
+    );
+}
+
+#[test]
+fn second_receipt_does_not_reuse_the_first() {
+    let engine = HudEngine::new();
+    assert!(lock(&engine, CARD_SLIP).receipt_locked);
+    let other = CARD_SLIP
+        .replace("04AbCd001005", "04AbCd001006")
+        .replace("95b14c5dac36", "95b14c5dac37");
+    let first = engine.process_frame(frame(&other)).unwrap();
+    assert!(!first.receipt_locked);
+    let second = lock(&engine, &other);
+    assert!(second.receipt_locked);
+    assert_eq!(second.parsed_receipt.unwrap().rrn, "04AbCd001006");
+}
+
+#[test]
+fn declined_receipt_does_not_lock_for_submit() {
+    let engine = HudEngine::new();
+    let declined = CARD_SLIP.replace("Response Code:           00", "Response Code:           05");
+    let state = lock(&engine, &declined);
+    assert!(!state.receipt_locked);
+    assert!(state.parsed_receipt.is_none());
 }

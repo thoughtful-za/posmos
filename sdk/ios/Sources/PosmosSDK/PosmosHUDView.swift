@@ -3,9 +3,11 @@ import SwiftUI
 struct PosmosHUDView: View {
     let state: ScanFrameState
     let recording: Bool
+    var receiptBox: CGRect? = nil
 
     var body: some View {
         ZStack {
+            ReceiptCorners(box: receiptBox)
             VStack(spacing: 18) {
                 if !state.prompt.isEmpty {
                     Text(state.prompt)
@@ -84,6 +86,43 @@ struct PosmosHUDView: View {
         case 5: return state.fieldLocks.responseCode
         default: return state.fieldLocks.totalAmountCents
         }
+    }
+}
+
+/// Blue corners follow the detected receipt. A missing box keeps the centred guide.
+struct ReceiptCorners: View {
+    let box: CGRect?
+
+    var body: some View {
+        GeometryReader { proxy in
+            let rect = mappedRect(in: proxy.size)
+            Path { path in
+                let length: CGFloat = 28
+                let corners = [
+                    (CGPoint(x: rect.minX, y: rect.minY), CGPoint(x: 1, y: 0), CGPoint(x: 0, y: 1)),
+                    (CGPoint(x: rect.maxX, y: rect.minY), CGPoint(x: -1, y: 0), CGPoint(x: 0, y: 1)),
+                    (CGPoint(x: rect.minX, y: rect.maxY), CGPoint(x: 1, y: 0), CGPoint(x: 0, y: -1)),
+                    (CGPoint(x: rect.maxX, y: rect.maxY), CGPoint(x: -1, y: 0), CGPoint(x: 0, y: -1)),
+                ]
+                for (origin, horizontal, vertical) in corners {
+                    path.move(to: CGPoint(x: origin.x + horizontal.x * length, y: origin.y + horizontal.y * length))
+                    path.addLine(to: origin)
+                    path.addLine(to: CGPoint(x: origin.x + vertical.x * length, y: origin.y + vertical.y * length))
+                }
+            }
+            .stroke(PosmosTheme.sky, lineWidth: 4)
+        }
+        .allowsHitTesting(false)
+    }
+
+    private func mappedRect(in size: CGSize) -> CGRect {
+        let normalized = box ?? CGRect(x: 0.22, y: 0.18, width: 0.56, height: 0.68)
+        return CGRect(
+            x: normalized.minX * size.width,
+            y: normalized.minY * size.height,
+            width: normalized.width * size.width,
+            height: normalized.height * size.height
+        )
     }
 }
 

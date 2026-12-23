@@ -34,7 +34,7 @@ public struct PosmosScannerView: View {
                     }
                 )
             } else {
-                PosmosHUDView(state: model.hudState, recording: model.isRecording)
+                PosmosHUDView(state: model.hudState, recording: model.isRecording, receiptBox: model.receiptBox)
             }
         }
         .onAppear { model.start() }
@@ -91,6 +91,7 @@ final class ScannerModel: NSObject, ObservableObject, CameraSessionDelegate {
     )
     @Published var completion: PosmosScanResult?
     @Published var isRecording = false
+    @Published var receiptBox: CGRect?
     @Published var showFaultCamera = false
     @Published var clientConfig: PosmosClientConfig?
 
@@ -114,19 +115,20 @@ final class ScannerModel: NSObject, ObservableObject, CameraSessionDelegate {
                 try self.camera.configure()
                 // start() begins recording only after the session is running.
                 self.camera.start()
-                DispatchQueue.main.async {
-                    self.isRecording = true
-                }
             } catch {
                 DispatchQueue.main.async { self.completion = .failed }
             }
         }
         Task {
-            self.clientConfig = try? await client.fetchConfig()
-            if self.clientConfig?.videoUploadEnabled != true {
+            // A failed config fetch must not hide REC or disable video.
+            var config: PosmosClientConfig?
+            for _ in 0..<3 where config == nil {
+                config = try? await client.fetchConfig()
+            }
+            self.clientConfig = config
+            if config?.videoUploadEnabled == false {
                 await MainActor.run {
                     self.camera.stopRecording()
-                    self.isRecording = false
                 }
             }
         }
@@ -137,15 +139,23 @@ final class ScannerModel: NSObject, ObservableObject, CameraSessionDelegate {
         camera.stop()
     }
 
-    func cameraSession(_ session: CameraSession, didOutput ocrText: String, luminance: Float, sharpness: Float) {
+    func cameraSession(
+        _ session: CameraSession,
+        didOutput ocrText: String,
+        luminance: Float,
+        sharpness: Float,
+        receiptBox: CGRect?
+    ) {
+        self.receiptBox = receiptBox
         camera.setTorch(enabled: hudState.torchRecommended)
+        let box = receiptBox ?? .zero
         let input = ScanFrameInput(
             ocrText: ocrText,
             meanLuminance: luminance,
-            receiptLeft: 0.22,
-            receiptTop: 0.18,
-            receiptRight: 0.78,
-            receiptBottom: 0.86,
+            receiptLeft: Float(box.minX),
+            receiptTop: Float(box.minY),
+            receiptRight: Float(box.maxX),
+            receiptBottom: Float(box.maxY),
             curlScore: 0.1,
             sharpness: sharpness
         )
@@ -157,19 +167,30 @@ final class ScannerModel: NSObject, ObservableObject, CameraSessionDelegate {
             pendingReceipt = receipt
             if isRecording {
                 camera.stopRecording()
+                // If recording already ended, the delegate will not fire again.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+                    self?.submitPendingIfNeeded()
+                }
             } else {
-                Task { await submit(receipt) }
+                submitPendingIfNeeded()
             }
         }
+    }
+
+    func cameraSession(_ session: CameraSession, recordingChanged isRecording: Bool) {
+        self.isRecording = isRecording
     }
 
     func cameraSessionDidFinishRecording(_ session: CameraSession, fileURL: URL?) {
         recordedVideo = fileURL
         isRecording = false
-        if let receipt = pendingReceipt {
-            pendingReceipt = nil
-            Task { await submit(receipt) }
-        }
+        submitPendingIfNeeded()
+    }
+
+    private func submitPendingIfNeeded() {
+        guard let receipt = pendingReceipt else { return }
+        pendingReceipt = nil
+        Task { await submit(receipt) }
     }
 
     func beginFaultReport() {
