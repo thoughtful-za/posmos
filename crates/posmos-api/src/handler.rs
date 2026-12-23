@@ -127,10 +127,15 @@ where
             Ok(v) => v,
             Err(_) => return json_error(400, "malformed"),
         };
-        if reject_if_pan_present(&scan.terminal_id)
-            || reject_if_pan_present(&scan.uti)
-            || reject_if_pan_present(&scan.rrn)
-            || reject_if_pan_present(&scan.auth_code)
+        let uti_pan = if posmos_core::uuid_field_exempt(&scan.uti) {
+            false
+        } else {
+            reject_if_pan_present_field(&scan.uti)
+        };
+        if reject_if_pan_present_field(&scan.terminal_id)
+            || uti_pan
+            || reject_if_pan_present_field(&scan.rrn)
+            || reject_if_pan_present_field(&scan.auth_code)
         {
             return json_error(400, "rejected");
         }
@@ -381,6 +386,10 @@ fn normalize_path(path: &str) -> String {
     } else {
         trimmed.to_string()
     }
+}
+
+fn reject_if_pan_present_field(raw: &str) -> bool {
+    posmos_core::contains_unmasked_pan(raw)
 }
 
 fn parse_json<T: DeserializeOwned>(body: &[u8]) -> Result<T, ()> {

@@ -19,6 +19,8 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
       - name: cargo test
         run: cargo test --workspace
+      - name: receipt parser binary builds
+        run: cargo build -p posmos-core --bin parse-receipt
       - name: reject committed secrets and live identifiers
         run: |
           set -euo pipefail
@@ -27,3 +29,11 @@ jobs:
             echo "Potential secret material found" >&2
             exit 1
           fi
+
+  vision:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Vision OCR and core parse
+        run: bash scripts/vision-receipt-test.sh

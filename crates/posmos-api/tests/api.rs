@@ -11,15 +11,13 @@ const TOKEN: &str = "demo-client-token";
 const HMAC: &str = "demo-hmac-secret-not-for-prod";
 
 fn synthetic_receipt() -> String {
-    // Scan submission rejects receipts older than max_receipt_age_hours (24).
-    let stamp = chrono::Utc::now().format("%d/%m/%Y TIME: %H:%M:%S");
-    format!(
-        "\
+    // Fixed so the dedup hash does not change with the time of day.
+    "\
 POSMOS DEMO MERCHANT
 TERMINAL ID: TERM-DEMO-001
-DATE: {stamp}
+DATE: 23/12/2026 TIME: 12:00:00
 CARD: 000000******1234
-UTI: UTI-DEMO-0001
+UTI: 12345678-9012-4aaa-8000-000000000001
 RRN: 123456789012
 AUTH CODE: A1B2C3
 RESPONSE CODE: 00
@@ -27,14 +25,17 @@ TSN: 000042
 TOTAL: 125.50
 APPROVED
 "
-    )
+    .to_string()
 }
 
 fn state() -> (
     Arc<MemoryBackend>,
     ApiState<MemoryBackend, MemoryBackend, MemoryBackend, MemoryBackend, MemoryBackend>,
 ) {
-    let backend = Arc::new(MemoryBackend::demo());
+    let mut backend = MemoryBackend::demo();
+    // The fixture receipt is fixed, so the age window must not depend on today.
+    backend.flags.max_receipt_age_hours = 24 * 365 * 40;
+    let backend = Arc::new(backend);
     let api = ApiState {
         config: backend.clone(),
         scans: backend.clone(),
@@ -205,11 +206,17 @@ fn unknown_terminal_body(terminal_id: &str) -> Vec<u8> {
     .unwrap()
 }
 
+fn demo_backend() -> MemoryBackend {
+    let mut backend = MemoryBackend::demo();
+    backend.flags.max_receipt_age_hours = 24 * 365 * 40;
+    backend
+}
+
 fn open_state() -> (
     Arc<MemoryBackend>,
     ApiState<MemoryBackend, MemoryBackend, MemoryBackend, MemoryBackend, MemoryBackend>,
 ) {
-    let mut backend = MemoryBackend::demo();
+    let mut backend = demo_backend();
     backend.flags.allow_unknown_terminals = true;
     let backend = Arc::new(backend);
     let api = ApiState {
@@ -278,7 +285,7 @@ async fn unknown_terminal_invalid_format_still_rejected_when_flag_enabled() {
 
 #[tokio::test]
 async fn disabled_terminal_rejected_even_when_flag_enabled() {
-    let mut backend = MemoryBackend::demo();
+    let mut backend = demo_backend();
     backend.flags.allow_unknown_terminals = true;
     backend.terminals.get_mut("TERM-DEMO-001").unwrap().enabled = false;
     let backend = Arc::new(backend);
@@ -297,7 +304,7 @@ async fn disabled_terminal_rejected_even_when_flag_enabled() {
 
 #[tokio::test]
 async fn known_terminal_without_webhook_is_stored_without_callback() {
-    let mut backend = MemoryBackend::demo();
+    let mut backend = demo_backend();
     backend
         .terminals
         .get_mut("TERM-DEMO-001")
@@ -326,4 +333,78 @@ async fn known_terminal_still_dispatches_callback_when_flag_enabled() {
     let v: Value = serde_json::from_slice(&resp.body).unwrap();
     assert_eq!(v["outcome"], "Done");
     assert_eq!(backend.callback_count(), 1);
+}
+
+#[tokio::test]
+async fn card_number_in_any_field_is_rejected() {
+    let (_b, api) = state();
+    let receipt = parse_receipt(&synthetic_receipt()).unwrap();
+    let base = serde_json::json!({
+        "date_time": receipt.date_time,
+        "terminal_id": receipt.terminal_id,
+        "uti": receipt.uti,
+        "rrn": receipt.rrn,
+        "auth_code": receipt.auth_code,
+        "response_code": receipt.response_code,
+        "total_amount_cents": receipt.total_amount_cents,
+        "dedup_key": receipt.dedup_key,
+        "profile_id": receipt.profile_id,
+    });
+    for (field, value) in [
+        ("rrn", serde_json::json!("4000000000000002")),
+        ("note", serde_json::json!("4000000000000002")),
+        ("total_amount_cents", serde_json::json!(4000000000000002i64)),
+    ] {
+        let mut payload = base.clone();
+        payload[field] = value;
+        let body = serde_json::to_vec(&payload).unwrap();
+        let resp = api.handle(signed("POST", "/v1/scans", &body)).await;
+        assert_eq!(resp.status, 400, "{field}");
+    }
+    let fault = serde_json::to_vec(&serde_json::json!({
+        "terminal_id": "TERM-DEMO-001",
+        "reason": "CARD4000000000000002",
+        "video_content_type": "video/mp4",
+        "video_content_length": 2048,
+        "photo_content_type": "image/jpeg",
+        "photo_content_length": 1024
+    }))
+    .unwrap();
+    let resp = api.handle(signed("POST", "/v1/faults", &fault)).await;
+    assert_eq!(resp.status, 400);
+    let bad = api.handle(signed("POST", "/v1/scans", b"not-json")).await;
+    assert_eq!(bad.status, 400);
+}
+
+#[tokio::test]
+async fn fixed_receipt_hash_with_a_long_digit_run_is_accepted() {
+    let (_b, api) = state();
+    let text = synthetic_receipt().replace("123456789012", "000000100067");
+    let receipt = parse_receipt(&text).unwrap();
+    let body = serde_json::to_vec(&serde_json::json!({
+        "date_time": receipt.date_time,
+        "terminal_id": receipt.terminal_id,
+        "uti": receipt.uti,
+        "rrn": receipt.rrn,
+        "auth_code": receipt.auth_code,
+        "response_code": receipt.response_code,
+        "total_amount_cents": receipt.total_amount_cents,
+        "masked_pan_last4": receipt.masked_pan_last4,
+        "tsn": receipt.tsn,
+        "dedup_key": receipt.dedup_key,
+        "profile_id": receipt.profile_id,
+        "video_content_type": "video/mp4",
+        "video_content_length": 1024
+    }))
+    .unwrap();
+    let payload: Value = serde_json::from_slice(&body).unwrap();
+    let key = payload["dedup_key"].as_str().unwrap();
+    assert!(
+        key.as_bytes()
+            .windows(13)
+            .any(|window| window.iter().all(u8::is_ascii_digit)),
+        "fixture hash must contain a 13-digit run"
+    );
+    let resp = api.handle(signed("POST", "/v1/scans", &body)).await;
+    assert_eq!(resp.status, 200);
 }
