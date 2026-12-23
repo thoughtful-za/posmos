@@ -3,7 +3,7 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
-swiftc -O scripts/vision-receipt-test.swift sdk/ios/Sources/PosmosSDK/OcrRows.swift -o /tmp/vision-receipt-test -framework AppKit -framework Vision
+swiftc -O -parse-as-library scripts/vision-receipt-test.swift sdk/ios/Sources/PosmosSDK/OcrRows.swift -o /tmp/vision-receipt-test -framework AppKit -framework Vision
 cargo build -p posmos-core --bin parse-receipt >/dev/null
 for variant in clean rotated blur contrast monitor; do
   text="$(/tmp/vision-receipt-test "$variant")"

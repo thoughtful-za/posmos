@@ -69,13 +69,18 @@ func recognize(_ image: CGImage) -> String {
     return rows.map { $0.map(\.0).joined(separator: " ") }.joined(separator: "\n")
 }
 
-let variant = CommandLine.arguments.dropFirst().first ?? "clean"
-let image: CGImage
-switch variant {
-case "rotated": image = render(receipt, rotate: 4, blur: false, contrast: 0.05)
-case "blur": image = render(receipt, rotate: 0, blur: true, contrast: 0.15)
-case "contrast": image = render(receipt, rotate: 0, blur: false, contrast: 0.35)
-case "monitor": image = render(receipt, rotate: 1.5, blur: false, contrast: 0.08)
-default: image = render(receipt, rotate: 0, blur: false, contrast: 0.02)
+@main
+struct VisionReceiptTest {
+    static func main() {
+        let variant = CommandLine.arguments.dropFirst().first ?? "clean"
+        let image: CGImage
+        switch variant {
+        case "rotated": image = render(receipt, rotate: 4, blur: false, contrast: 0.05)
+        case "blur": image = render(receipt, rotate: 0, blur: true, contrast: 0.15)
+        case "contrast": image = render(receipt, rotate: 0, blur: false, contrast: 0.35)
+        case "monitor": image = render(receipt, rotate: 1.5, blur: false, contrast: 0.08)
+        default: image = render(receipt, rotate: 0, blur: false, contrast: 0.02)
+        }
+        print(recognize(image))
+    }
 }
-print(recognize(image))
