@@ -50,7 +50,13 @@ pub fn scan_pan(input: &str) -> PanScan {
         }
 
         let span_len = i - start;
-        if (13..=19).contains(&digits) || (masks > 0 && digits + masks >= 12 && span_len >= 12) {
+        // A decimal run inside a hex digest is not a card number.
+        let hex_neighbor = (start > 0 && is_hex_letter(bytes[start - 1]))
+            || (i < bytes.len() && is_hex_letter(bytes[i]));
+        if !hex_neighbor
+            && ((13..=19).contains(&digits)
+                || (masks > 0 && digits + masks >= 12 && span_len >= 12))
+        {
             if last_digit_count >= 4 {
                 last4 = Some([
                     last_digits[(last_digit_count - 4) % 4],
@@ -102,7 +108,9 @@ pub fn redact_pans_in_place(buf: &mut String) -> PanScan {
                 break;
             }
         }
-        if (13..=19).contains(&digit_positions.len()) {
+        let hex_neighbor = (start > 0 && is_hex_letter(bytes[start - 1]))
+            || (i < bytes.len() && is_hex_letter(bytes[i]));
+        if !hex_neighbor && (13..=19).contains(&digit_positions.len()) {
             let keep_from = digit_positions.len() - 4;
             for (n, pos) in digit_positions.iter().enumerate() {
                 if n < keep_from {
@@ -134,6 +142,10 @@ fn is_pan_separator(b: u8) -> bool {
     matches!(b, b' ' | b'-')
 }
 
+fn is_hex_letter(b: u8) -> bool {
+    matches!(b, b'a'..=b'f' | b'A'..=b'F')
+}
+
 fn is_pan_body(b: u8) -> bool {
     b.is_ascii_digit() || is_pan_mask(b)
 }
@@ -159,6 +171,12 @@ mod tests {
         let scan = scan_pan("CARD 000000******1234");
         assert!(!scan.found_unmasked);
         assert_eq!(scan.last4, Some(*b"1234"));
+    }
+
+    #[test]
+    fn hex_digest_is_not_a_card_number() {
+        let scan = scan_pan("6b49872db18441b58b9c2565606449473d1410b57ea0fe0ac2764a3c50ac1f9d");
+        assert!(!scan.found_unmasked);
     }
 
     #[test]
