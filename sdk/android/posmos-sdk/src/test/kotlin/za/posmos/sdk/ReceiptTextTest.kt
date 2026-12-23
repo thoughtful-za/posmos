@@ -60,6 +60,8 @@ class ReceiptTextTest {
     fun fillCenterCropsTheSidesOnATallPreview() {
         val mapped = fillCenterRect(0.25f, 0.20f, 0.75f, 0.80f, 1080f, 1920f, 390f, 844f)
         assertEquals(195f, (mapped[0] + mapped[2]) / 2f, 0.5f)
-        assert(mapped[0] > 0.25f * 390f)
+        // Filling the taller preview crops the sides, so the box is wider than a straight scale.
+        assert(mapped[0] < 0.25f * 390f)
+        assert(mapped[2] > 0.75f * 390f)
     }
 }

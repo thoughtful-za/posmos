@@ -15,13 +15,23 @@ pub struct PanScan {
 /// last four digits are retained. Mask characters (`*`, `X`, `x`, `#`) mark a
 /// sequence as already masked.
 pub fn scan_pan(input: &str) -> PanScan {
+    scan_pan_exempt(input, &[])
+}
+
+fn is_exempt(exempt: &[bool], index: usize) -> bool {
+    exempt.get(index).copied().unwrap_or(false)
+}
+
+/// Shared card scan. Exempt bytes are ignored and break a run, so detection and
+/// redaction see the same spans.
+fn scan_pan_exempt(input: &str, exempt: &[bool]) -> PanScan {
     let bytes = input.as_bytes();
     let mut i = 0;
     let mut found_unmasked = false;
     let mut last4 = None;
 
     while i < bytes.len() {
-        if !bytes[i].is_ascii_digit() && !is_pan_mask(bytes[i]) {
+        if is_exempt(exempt, i) || (!bytes[i].is_ascii_digit() && !is_pan_mask(bytes[i])) {
             i += 1;
             continue;
         }
@@ -33,6 +43,9 @@ pub fn scan_pan(input: &str) -> PanScan {
         let mut last_digit_count = 0usize;
 
         while i < bytes.len() {
+            if is_exempt(exempt, i) {
+                break;
+            }
             let b = bytes[i];
             if b.is_ascii_digit() {
                 last_digits[last_digit_count % 4] = b;
@@ -42,12 +55,18 @@ pub fn scan_pan(input: &str) -> PanScan {
             } else if is_pan_mask(b) {
                 masks += 1;
                 i += 1;
-            } else if is_pan_separator(b) && i + 1 < bytes.len() && is_pan_body(bytes[i + 1]) {
+            } else if digits > 0
+                && is_pan_separator(b)
+                && i + 1 < bytes.len()
+                && !is_exempt(exempt, i + 1)
+                && is_pan_body(bytes[i + 1])
+            {
                 i += 1;
             } else {
                 break;
             }
         }
+        let _ = start;
 
         let span_len = i - start;
         if (13..=19).contains(&digits) || (masks > 0 && digits + masks >= 12 && span_len >= 12) {
@@ -76,7 +95,11 @@ pub fn scan_pan(input: &str) -> PanScan {
 /// Digits are overwritten with `*`, keeping only the last four digits of each
 /// sequence. Returns whether any unmasked PAN was found.
 pub fn redact_pans_in_place(buf: &mut String) -> PanScan {
-    let scan = scan_pan(buf);
+    redact_pans_exempt(buf, &[])
+}
+
+fn redact_pans_exempt(buf: &mut String, exempt: &[bool]) -> PanScan {
+    let scan = scan_pan_exempt(buf, exempt);
     if !scan.found_unmasked {
         return scan;
     }
@@ -85,18 +108,25 @@ pub fn redact_pans_in_place(buf: &mut String) -> PanScan {
     let mut bytes = buf.as_bytes().to_vec();
     let mut i = 0;
     while i < bytes.len() {
-        if !bytes[i].is_ascii_digit() {
+        if is_exempt(exempt, i) || !bytes[i].is_ascii_digit() {
             i += 1;
             continue;
         }
         let start = i;
         let mut digit_positions = Vec::with_capacity(19);
         while i < bytes.len() {
+            if is_exempt(exempt, i) {
+                break;
+            }
             let b = bytes[i];
             if b.is_ascii_digit() {
                 digit_positions.push(i);
                 i += 1;
-            } else if is_pan_separator(b) && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit() {
+            } else if is_pan_separator(b)
+                && i + 1 < bytes.len()
+                && !is_exempt(exempt, i + 1)
+                && bytes[i + 1].is_ascii_digit()
+            {
                 i += 1;
             } else {
                 break;
@@ -129,52 +159,13 @@ pub fn contains_unmasked_pan(input: &str) -> bool {
 /// OCR may contain a UUID transaction id. Exempt only that shape, and only when
 /// the token is not made entirely of decimal digits.
 pub fn contains_unmasked_pan_in_ocr(input: &str) -> bool {
-    scan_pan(&mask_ocr_uuids(input)).found_unmasked
+    let exempt = exempt_ocr_uuids(input);
+    scan_pan_exempt(input, &exempt).found_unmasked
 }
 
 pub fn redact_ocr_pans_in_place(buf: &mut String) -> PanScan {
-    let masked = mask_ocr_uuids(buf);
-    let scan = scan_pan(&masked);
-    if !scan.found_unmasked {
-        return scan;
-    }
-    let exempt = masked.as_bytes();
-    let mut bytes = buf.as_bytes().to_vec();
-    let mut i = 0;
-    while i < bytes.len() {
-        if !bytes[i].is_ascii_digit() || exempt[i] == b'x' {
-            i += 1;
-            continue;
-        }
-        let start = i;
-        let mut digit_positions = Vec::with_capacity(19);
-        while i < bytes.len() {
-            let b = bytes[i];
-            if b.is_ascii_digit() && exempt[i] != b'x' {
-                digit_positions.push(i);
-                i += 1;
-            } else if is_pan_separator(b) && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit() {
-                i += 1;
-            } else {
-                break;
-            }
-        }
-        if (13..=19).contains(&digit_positions.len()) {
-            let keep_from = digit_positions.len() - 4;
-            for (n, pos) in digit_positions.iter().enumerate() {
-                if n < keep_from {
-                    bytes[*pos] = b'*';
-                }
-            }
-        }
-        if i == start {
-            i += 1;
-        }
-    }
-    let redacted = String::from_utf8(bytes).unwrap_or_default();
-    buf.zeroize();
-    *buf = redacted;
-    scan
+    let exempt = exempt_ocr_uuids(buf);
+    redact_pans_exempt(buf, &exempt)
 }
 
 /// A UUID field may be exempt only when the whole value has the 8-4-4-4-12 shape.
@@ -216,24 +207,22 @@ fn has_hex_letter(value: &str) -> bool {
         .any(|b| matches!(b, b'a'..=b'f' | b'A'..=b'F'))
 }
 
-fn mask_range(bytes: &mut [u8], start: usize, end: usize) {
-    for byte in &mut bytes[start..end] {
-        if *byte != b'\n' {
-            *byte = b'x';
-        }
+fn mark_range(exempt: &mut [bool], start: usize, end: usize) {
+    for flag in &mut exempt[start..end] {
+        *flag = true;
     }
 }
 
-/// Replace exempt UUID tokens with `x`, including a UTI wrapped after a hyphen.
-fn mask_ocr_uuids(input: &str) -> String {
-    let mut bytes = input.as_bytes().to_vec();
+/// Mark exempt UUID tokens, including a UTI wrapped after a hyphen.
+fn exempt_ocr_uuids(input: &str) -> Vec<bool> {
     let original = input.as_bytes();
+    let mut exempt = vec![false; original.len()];
     let mut i = 0;
     while i + 36 <= original.len() {
         if let Ok(slice) = std::str::from_utf8(&original[i..i + 36]) {
             if uuid_shaped_token(slice) && has_hex_letter(slice) && whole_token(original, i, i + 36)
             {
-                mask_range(&mut bytes, i, i + 36);
+                mark_range(&mut exempt, i, i + 36);
                 i += 36;
                 continue;
             }
@@ -250,8 +239,6 @@ fn mask_ocr_uuids(input: &str) -> String {
         let prefix = first.trim_end();
         let suffix = second.trim_start();
         let prefix_start = offset + (first.len() - first.trim_start().len());
-        let lead = first.len() - prefix.len();
-        let _ = lead;
         if let Some(token) = prefix.split_whitespace().last() {
             if token.ends_with('-') {
                 let token_start = prefix_start + prefix.len() - token.len();
@@ -260,14 +247,14 @@ fn mask_ocr_uuids(input: &str) -> String {
                 if uuid_shaped_token(&combined) && has_hex_letter(&combined) {
                     let next_start =
                         offset + first.len() + 1 + (second.len() - second.trim_start().len());
-                    mask_range(&mut bytes, token_start, token_start + token.len());
-                    mask_range(&mut bytes, next_start, next_start + next.len());
+                    mark_range(&mut exempt, token_start, token_start + token.len());
+                    mark_range(&mut exempt, next_start, next_start + next.len());
                 }
             }
         }
         offset += first.len() + 1;
     }
-    String::from_utf8(bytes).unwrap_or_else(|_| input.to_string())
+    exempt
 }
 
 fn is_pan_mask(b: u8) -> bool {
@@ -333,6 +320,28 @@ mod tests {
             contains_unmasked_pan_in_ocr(all_digits),
             contains_unmasked_pan(all_digits)
         );
+    }
+
+    #[test]
+    fn card_number_beside_a_uuid_is_redacted() {
+        let uuid = "11b5b3d2-7123-4123-9461-95b14c5dac36";
+        let cases = [
+            format!("{uuid} 4000000000000002"),
+            format!("4000000000000002 {uuid}"),
+            format!("{uuid}-4000000000000002"),
+            "4000000000000002 11b5b3d2-7123-4123-9461-\n95b14c5dac36".to_string(),
+            "11b5b3d2-7123-4123-9461-\n95b14c5dac36 4000000000000002".to_string(),
+            "11b5b3d2-7123-4123-9461-\n95b14c5dac36-4000000000000002".to_string(),
+            "x 4000000000000002".to_string(),
+        ];
+        for raw in cases {
+            assert!(contains_unmasked_pan_in_ocr(&raw), "{raw}");
+            let redacted = crate::redact_ocr_text(raw.clone());
+            assert!(!redacted.contains("4000000000000002"), "{redacted}");
+            if raw.contains(uuid) {
+                assert!(redacted.contains(uuid), "{redacted}");
+            }
+        }
     }
 
     #[test]
