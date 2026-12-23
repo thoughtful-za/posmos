@@ -35,12 +35,9 @@ final class CameraSession: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
         videoOutput.alwaysDiscardsLateVideoFrames = true
         videoOutput.setSampleBufferDelegate(self, queue: sessionQueue)
         // Prefer the native bi-planar format. Luminance reads the Y plane.
-        let preferred = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
-        if videoOutput.availableVideoCVPixelFormatTypes.contains(preferred) {
-            videoOutput.videoSettings = [
-                kCVPixelBufferPixelFormatTypeKey as String: preferred
-            ]
-        }
+        videoOutput.videoSettings = [
+            kCVPixelBufferPixelFormatTypeKey as String: NSNumber(value: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)
+        ]
         guard captureSession.canAddOutput(videoOutput) else { throw CameraSessionError.configuration }
         captureSession.addOutput(videoOutput)
 
