@@ -1,7 +1,7 @@
 use sha2::{Digest, Sha256};
 
 use crate::error::PosmosError;
-use crate::pan::contains_unmasked_pan;
+use crate::pan::{contains_unmasked_pan, dedup_key_exempt, uuid_field_exempt};
 use crate::parse::finalize_receipt;
 use crate::profile::ReceiptProfileId;
 use crate::receipt::{ParsedReceipt, PartialReceipt};
@@ -16,7 +16,7 @@ pub fn validate_partial(partial: &PartialReceipt) -> Result<ParsedReceipt, Posmo
 pub fn validate_receipt(receipt: &ParsedReceipt) -> Result<(), PosmosError> {
     if contains_unmasked_pan(&receipt.date_time)
         || contains_unmasked_pan(&receipt.terminal_id)
-        || contains_unmasked_pan(&receipt.uti)
+        || (!uuid_field_exempt(&receipt.uti) && contains_unmasked_pan(&receipt.uti))
         || contains_unmasked_pan(&receipt.rrn)
         || contains_unmasked_pan(&receipt.auth_code)
         || contains_unmasked_pan(&receipt.response_code)
@@ -25,7 +25,7 @@ pub fn validate_receipt(receipt: &ParsedReceipt) -> Result<(), PosmosError> {
             .as_deref()
             .is_some_and(contains_unmasked_pan)
         || receipt.tsn.as_deref().is_some_and(contains_unmasked_pan)
-        || contains_unmasked_pan(&receipt.dedup_key)
+        || (!dedup_key_exempt(&receipt.dedup_key) && contains_unmasked_pan(&receipt.dedup_key))
     {
         return Err(PosmosError::UnmaskedPan);
     }
@@ -77,7 +77,6 @@ fn reject_if_pan_leaked(partial: &PartialReceipt) -> Result<(), PosmosError> {
     let fields = [
         partial.date_time.as_deref(),
         partial.terminal_id.as_deref(),
-        partial.uti.as_deref(),
         partial.rrn.as_deref(),
         partial.auth_code.as_deref(),
         partial.response_code.as_deref(),
@@ -86,6 +85,13 @@ fn reject_if_pan_leaked(partial: &PartialReceipt) -> Result<(), PosmosError> {
     ];
     for field in fields.into_iter().flatten() {
         if contains_unmasked_pan(field) {
+            return Err(PosmosError::UnmaskedPan);
+        }
+    }
+    if let Some(uti) = partial.uti.as_deref() {
+        let exempt =
+            uuid_field_exempt(uti) && uti.bytes().any(|b| matches!(b, b'a'..=b'f' | b'A'..=b'F'));
+        if !exempt && contains_unmasked_pan(uti) {
             return Err(PosmosError::UnmaskedPan);
         }
     }

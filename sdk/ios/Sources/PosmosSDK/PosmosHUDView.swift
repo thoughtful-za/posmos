@@ -3,9 +3,12 @@ import SwiftUI
 struct PosmosHUDView: View {
     let state: ScanFrameState
     let recording: Bool
+    var receiptQuad: ReceiptQuad? = nil
+    var imageSize: CGSize = CGSize(width: 1080, height: 1920)
 
     var body: some View {
         ZStack {
+            ReceiptCorners(quad: receiptQuad, imageSize: imageSize)
             VStack(spacing: 18) {
                 if !state.prompt.isEmpty {
                     Text(state.prompt)
@@ -84,6 +87,49 @@ struct PosmosHUDView: View {
         case 5: return state.fieldLocks.responseCode
         default: return state.fieldLocks.totalAmountCents
         }
+    }
+}
+
+/// Blue corners follow the detected receipt. A missing box keeps the centred guide.
+struct ReceiptCorners: View {
+    let quad: ReceiptQuad?
+    let imageSize: CGSize
+
+    var body: some View {
+        GeometryReader { proxy in
+            let corners = mappedCorners(in: proxy.size)
+            Path { path in
+                let length: CGFloat = 28
+                let pairs = [
+                    (corners.topLeft, corners.topRight, corners.bottomLeft),
+                    (corners.topRight, corners.topLeft, corners.bottomRight),
+                    (corners.bottomRight, corners.bottomLeft, corners.topRight),
+                    (corners.bottomLeft, corners.bottomRight, corners.topLeft),
+                ]
+                for (origin, alongA, alongB) in pairs {
+                    path.move(to: point(from: origin, toward: alongA, length: length))
+                    path.addLine(to: origin)
+                    path.addLine(to: point(from: origin, toward: alongB, length: length))
+                }
+            }
+            .stroke(PosmosTheme.sky, lineWidth: 4)
+        }
+        .allowsHitTesting(false)
+    }
+
+    private func mappedCorners(in size: CGSize) -> (topLeft: CGPoint, topRight: CGPoint, bottomRight: CGPoint, bottomLeft: CGPoint) {
+        let source = quad ?? ReceiptQuad.from(bounds: CGRect(x: 0.22, y: 0.18, width: 0.56, height: 0.68))
+        func map(_ point: CGPoint) -> CGPoint {
+            PreviewMap.aspectFillPoint(normalized: point, imageSize: imageSize, viewSize: size)
+        }
+        return (map(source.topLeft), map(source.topRight), map(source.bottomRight), map(source.bottomLeft))
+    }
+
+    private func point(from origin: CGPoint, toward target: CGPoint, length: CGFloat) -> CGPoint {
+        let dx = target.x - origin.x
+        let dy = target.y - origin.y
+        let distance = max(hypot(dx, dy), 1)
+        return CGPoint(x: origin.x + dx / distance * length, y: origin.y + dy / distance * length)
     }
 }
 
