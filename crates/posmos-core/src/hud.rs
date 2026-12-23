@@ -7,7 +7,8 @@ use crate::profile::ReceiptProfileId;
 use crate::receipt::{ParsedReceipt, PartialReceipt};
 use crate::validate::validate_partial;
 
-const LOCK_STABLE_FRAMES: u8 = 2;
+const LOCK_STABLE_FRAMES: u8 = 3;
+const RECEIPT_GONE_FRAMES: u8 = 4;
 const TORCH_ON_BELOW: f32 = 0.32;
 const TORCH_OFF_ABOVE: f32 = 0.44;
 const CURL_FLATTEN_ABOVE: f32 = 0.45;
@@ -96,8 +97,12 @@ struct HudEngineInner {
     profile_id: ReceiptProfileId,
     stable: [u8; 7],
     last: PartialReceipt,
+    confirmed: PartialReceipt,
     locks: FieldLocks,
     torch_on: bool,
+    empty_frames: u8,
+    pending_amount: Option<i64>,
+    pending_amount_hits: u8,
 }
 
 #[uniffi::export]
@@ -114,8 +119,12 @@ impl HudEngine {
                 profile_id,
                 stable: [0; 7],
                 last: PartialReceipt::default(),
+                confirmed: PartialReceipt::default(),
                 locks: FieldLocks::default(),
                 torch_on: false,
+                empty_frames: 0,
+                pending_amount: None,
+                pending_amount_hits: 0,
             }),
         })
     }
@@ -124,8 +133,12 @@ impl HudEngine {
         let mut inner = self.inner.lock().map_err(|_| PosmosError::Internal)?;
         inner.stable = [0; 7];
         inner.last = PartialReceipt::default();
+        inner.confirmed = PartialReceipt::default();
         inner.locks = FieldLocks::default();
         inner.torch_on = false;
+        inner.empty_frames = 0;
+        inner.pending_amount = None;
+        inner.pending_amount_hits = 0;
         Ok(())
     }
 
@@ -155,8 +168,24 @@ impl HudEngineInner {
             extract_partial(&input.ocr_text, self.profile_id).unwrap_or_default()
         };
 
-        self.update_locks(&partial);
-        self.last = partial;
+        if input.ocr_text.trim().is_empty() {
+            self.empty_frames = self.empty_frames.saturating_add(1);
+            if self.empty_frames >= RECEIPT_GONE_FRAMES {
+                self.clear_receipt();
+            }
+        } else {
+            self.empty_frames = 0;
+            if same_new_receipt(&self.confirmed, &self.last, &partial) {
+                self.clear_receipt();
+            }
+            // Do not mix fields from a frame whose identity disagrees with the lock.
+            if identity_conflicts(&self.confirmed, &partial) {
+                self.last = partial;
+            } else {
+                self.update_locks(&partial);
+                self.last = partial;
+            }
+        }
 
         let locked_count = self.locks.locked_count();
         let lock_percent = ((locked_count as u16) * 100 / 7) as u8;
@@ -167,7 +196,7 @@ impl HudEngineInner {
         };
 
         let parsed = if locked_count == 7 {
-            validate_partial(&self.last).ok()
+            validate_partial(&self.confirmed).ok()
         } else {
             None
         };
@@ -185,50 +214,94 @@ impl HudEngineInner {
         })
     }
 
+    fn clear_receipt(&mut self) {
+        self.stable = [0; 7];
+        self.last = PartialReceipt::default();
+        self.confirmed = PartialReceipt::default();
+        self.locks = FieldLocks::default();
+        self.pending_amount = None;
+        self.pending_amount_hits = 0;
+    }
+
     fn update_locks(&mut self, partial: &PartialReceipt) {
-        let current = [
+        agree_text(
+            &mut self.stable[0],
+            &mut self.confirmed.date_time,
             partial.date_time.as_deref(),
-            partial.terminal_id.as_deref(),
-            partial.uti.as_deref(),
-            partial.rrn.as_deref(),
-            partial.auth_code.as_deref(),
-            partial.response_code.as_deref(),
-        ];
-        let previous = [
             self.last.date_time.as_deref(),
+        );
+        agree_text(
+            &mut self.stable[1],
+            &mut self.confirmed.terminal_id,
+            partial.terminal_id.as_deref(),
             self.last.terminal_id.as_deref(),
+        );
+        agree_text(
+            &mut self.stable[2],
+            &mut self.confirmed.uti,
+            partial.uti.as_deref(),
             self.last.uti.as_deref(),
+        );
+        agree_text(
+            &mut self.stable[3],
+            &mut self.confirmed.rrn,
+            partial.rrn.as_deref(),
             self.last.rrn.as_deref(),
+        );
+        agree_text(
+            &mut self.stable[4],
+            &mut self.confirmed.auth_code,
+            partial.auth_code.as_deref(),
             self.last.auth_code.as_deref(),
+        );
+        agree_text(
+            &mut self.stable[5],
+            &mut self.confirmed.response_code,
+            partial.response_code.as_deref(),
             self.last.response_code.as_deref(),
-        ];
-
-        for i in 0..6 {
-            match (current[i], previous[i]) {
-                (Some(now), Some(prev)) if now == prev => {
-                    self.stable[i] = self.stable[i].saturating_add(1);
-                }
-                (Some(_), _) => self.stable[i] = 1,
-                _ => self.stable[i] = 0,
-            }
-        }
-
-        match (partial.total_amount_cents, self.last.total_amount_cents) {
+        );
+        match (
+            partial.total_amount_cents,
+            self.confirmed.total_amount_cents,
+        ) {
             (Some(now), Some(prev)) if now == prev => {
-                self.stable[6] = self.stable[6].saturating_add(1);
+                self.stable[6] = self.stable[6].saturating_add(1).max(LOCK_STABLE_FRAMES);
             }
-            (Some(_), _) => self.stable[6] = 1,
-            _ => self.stable[6] = 0,
+            (Some(now), None) if self.last.total_amount_cents == Some(now) => {
+                self.stable[6] = self.stable[6].saturating_add(1);
+                if self.stable[6] >= LOCK_STABLE_FRAMES {
+                    self.confirmed.total_amount_cents = Some(now);
+                }
+            }
+            (Some(_), None) => self.stable[6] = 1,
+            (Some(now), Some(_)) => {
+                if self.pending_amount == Some(now) {
+                    self.pending_amount_hits = self.pending_amount_hits.saturating_add(1);
+                } else {
+                    self.pending_amount = Some(now);
+                    self.pending_amount_hits = 1;
+                }
+                if self.pending_amount_hits >= LOCK_STABLE_FRAMES {
+                    self.confirmed.total_amount_cents = Some(now);
+                    self.stable[6] = LOCK_STABLE_FRAMES;
+                    self.pending_amount = None;
+                    self.pending_amount_hits = 0;
+                }
+            }
+            (None, _) => {}
         }
 
         self.locks = FieldLocks {
-            date_time: self.stable[0] >= LOCK_STABLE_FRAMES,
-            terminal_id: self.stable[1] >= LOCK_STABLE_FRAMES,
-            uti: self.stable[2] >= LOCK_STABLE_FRAMES,
-            rrn: self.stable[3] >= LOCK_STABLE_FRAMES,
-            auth_code: self.stable[4] >= LOCK_STABLE_FRAMES,
-            response_code: self.stable[5] >= LOCK_STABLE_FRAMES,
-            total_amount_cents: self.stable[6] >= LOCK_STABLE_FRAMES,
+            date_time: self.confirmed.date_time.is_some() && self.stable[0] >= LOCK_STABLE_FRAMES,
+            terminal_id: self.confirmed.terminal_id.is_some()
+                && self.stable[1] >= LOCK_STABLE_FRAMES,
+            uti: self.confirmed.uti.is_some() && self.stable[2] >= LOCK_STABLE_FRAMES,
+            rrn: self.confirmed.rrn.is_some() && self.stable[3] >= LOCK_STABLE_FRAMES,
+            auth_code: self.confirmed.auth_code.is_some() && self.stable[4] >= LOCK_STABLE_FRAMES,
+            response_code: self.confirmed.response_code.is_some()
+                && self.stable[5] >= LOCK_STABLE_FRAMES,
+            total_amount_cents: self.confirmed.total_amount_cents.is_some()
+                && self.stable[6] >= LOCK_STABLE_FRAMES,
         };
     }
 
@@ -275,6 +348,63 @@ impl HudEngineInner {
     }
 }
 
+fn agree_text(
+    stable: &mut u8,
+    confirmed: &mut Option<String>,
+    current: Option<&str>,
+    previous: Option<&str>,
+) {
+    match (current, previous) {
+        (Some(now), Some(prev)) if now == prev => {
+            *stable = stable.saturating_add(1);
+            if *stable >= LOCK_STABLE_FRAMES {
+                *confirmed = Some(now.to_string());
+            }
+        }
+        (Some(_), _) => *stable = 1,
+        // A missed or unreadable frame keeps the confirmed value.
+        (None, _) => {}
+    }
+}
+
+fn identity_conflicts(confirmed: &PartialReceipt, current: &PartialReceipt) -> bool {
+    receipt_identity_changed(confirmed, current)
+}
+
+fn same_new_receipt(
+    confirmed: &PartialReceipt,
+    previous: &PartialReceipt,
+    current: &PartialReceipt,
+) -> bool {
+    receipt_identity_changed(confirmed, previous)
+        && receipt_identity_changed(confirmed, current)
+        && same_identity(previous, current)
+}
+
+fn same_identity(left: &PartialReceipt, right: &PartialReceipt) -> bool {
+    fn same(a: &Option<String>, b: &Option<String>) -> bool {
+        matches!((a, b), (Some(left), Some(right)) if left == right)
+    }
+    same(&left.uti, &right.uti)
+        || same(&left.rrn, &right.rrn)
+        || (same(&left.terminal_id, &right.terminal_id)
+            && left.total_amount_cents.is_some()
+            && left.total_amount_cents == right.total_amount_cents)
+}
+
+fn receipt_identity_changed(confirmed: &PartialReceipt, current: &PartialReceipt) -> bool {
+    fn differs(left: &Option<String>, right: &Option<String>) -> bool {
+        matches!((left, right), (Some(a), Some(b)) if a != b)
+    }
+    differs(&confirmed.uti, &current.uti)
+        || differs(&confirmed.rrn, &current.rrn)
+        || differs(&confirmed.terminal_id, &current.terminal_id)
+        || matches!(
+            (confirmed.total_amount_cents, current.total_amount_cents),
+            (Some(a), Some(b)) if a != b
+        )
+}
+
 impl Default for HudEngine {
     fn default() -> Self {
         Self {
@@ -282,8 +412,12 @@ impl Default for HudEngine {
                 profile_id: ReceiptProfileId::EmvThermalV1,
                 stable: [0; 7],
                 last: PartialReceipt::default(),
+                confirmed: PartialReceipt::default(),
                 locks: FieldLocks::default(),
                 torch_on: false,
+                empty_frames: 0,
+                pending_amount: None,
+                pending_amount_hits: 0,
             }),
         }
     }

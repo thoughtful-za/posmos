@@ -30,6 +30,28 @@ final class PosmosScanResultTests: XCTestCase {
         XCTAssertNil(response.scanResult.internalId)
     }
 
+    func testAspectFillOnTallPhoneKeepsReceiptCentred() {
+        let mapped = PreviewMap.aspectFillRect(
+            normalized: CGRect(x: 0.25, y: 0.20, width: 0.50, height: 0.60),
+            imageSize: CGSize(width: 1080, height: 1920),
+            viewSize: CGSize(width: 390, height: 844)
+        )
+        // 9:19.5 is taller than 9:16, so aspect-fill crops the sides.
+        XCTAssertGreaterThan(mapped.minX, 0.25 * 390)
+        XCTAssertEqual(mapped.midX, 195, accuracy: 0.5)
+        XCTAssertEqual(mapped.width / mapped.height, (0.50 * 1080) / (0.60 * 1920), accuracy: 0.01)
+    }
+
+    func testDenseRowsStaySeparate() {
+        let rows = OcrRows.rebuild([
+            ("Terminal:", CGRect(x: 0.1, y: 0.50, width: 0.2, height: 0.016)),
+            ("12345678", CGRect(x: 0.6, y: 0.50, width: 0.2, height: 0.016)),
+            ("RRN:", CGRect(x: 0.1, y: 0.482, width: 0.15, height: 0.016)),
+            ("09QwEr482913", CGRect(x: 0.55, y: 0.482, width: 0.3, height: 0.016)),
+        ])
+        XCTAssertEqual(rows, "Terminal: 12345678\nRRN: 09QwEr482913")
+    }
+
     func testFailedResultHasNilInternalId() {
         XCTAssertEqual(PosmosScanResult.failed.outcome, .failed)
         XCTAssertNil(PosmosScanResult.failed.internalId)

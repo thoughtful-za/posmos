@@ -100,6 +100,9 @@ fun PosmosScannerView(
     var activeRecording by remember { mutableStateOf<Recording?>(null) }
     var submitting by remember { mutableStateOf(false) }
     var imageCapture by remember { mutableStateOf<ImageCapture?>(null) }
+    var receiptBox by remember { mutableStateOf<FloatArray?>(null) }
+    var uprightWidth by remember { mutableStateOf(720f) }
+    var uprightHeight by remember { mutableStateOf(1280f) }
 
     val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
 
@@ -154,9 +157,12 @@ fun PosmosScannerView(
                             image = image,
                             engine = engine,
                             recognizer = recognizer,
-                            onState = { state ->
+                            onState = { state, box, imageW, imageH ->
                                 previewView.post {
                                     hud = state
+                                    receiptBox = smoothBox(receiptBox, box)
+                                    uprightWidth = imageW
+                                    uprightHeight = imageH
                                     camera?.cameraControl?.enableTorch(state.torchRecommended)
                                     if (state.receiptLocked && state.parsedReceipt != null && !submitting) {
                                         submitting = true
@@ -233,7 +239,13 @@ fun PosmosScannerView(
                 },
             )
         } else {
-            PosmosHud(state = hud, recording = recording)
+            PosmosHud(
+                state = hud,
+                recording = recording,
+                receiptBox = receiptBox,
+                imageWidth = uprightWidth,
+                imageHeight = uprightHeight,
+            )
         }
     }
 }
@@ -242,7 +254,7 @@ private fun processFrame(
     image: ImageProxy,
     engine: HudEngine,
     recognizer: com.google.mlkit.vision.text.TextRecognizer,
-    onState: (ScanFrameState) -> Unit,
+    onState: (ScanFrameState, FloatArray?, Float, Float) -> Unit,
 ) {
     val media = image.image
     if (media == null) {
@@ -253,24 +265,96 @@ private fun processFrame(
     val luminance = meanLuminance(image)
     recognizer.process(input)
         .addOnSuccessListener { text ->
-            val redacted = redactOcrText(text.text)
+            val fragments = text.textBlocks.flatMap { block ->
+                block.lines.mapNotNull { line ->
+                    val box = line.boundingBox ?: return@mapNotNull null
+                    val upright = uprightSize(image.width, image.height, image.imageInfo.rotationDegrees)
+                    val width = upright.first.coerceAtLeast(1).toFloat()
+                    val height = upright.second.coerceAtLeast(1).toFloat()
+                    OcrFragment(
+                        text = line.text,
+                        left = box.left / width,
+                        top = box.top / height,
+                        right = box.right / width,
+                        bottom = box.bottom / height,
+                    )
+                }
+            }
+            val rebuilt = if (fragments.isEmpty()) text.text else rebuildRows(fragments)
+            val redacted = redactOcrText(rebuilt)
+            val upright = uprightSize(image.width, image.height, image.imageInfo.rotationDegrees)
+            val box = chooseReceiptBox(brightReceiptBox(image), textUnion(fragments))
             val state = runCatching {
                 engine.processFrame(
                     ScanFrameInput(
                         ocrText = redacted,
                         meanLuminance = luminance,
-                        receiptLeft = 0.22f,
-                        receiptTop = 0.18f,
-                        receiptRight = 0.78f,
-                        receiptBottom = 0.86f,
+                        receiptLeft = box?.get(0) ?: 0f,
+                        receiptTop = box?.get(1) ?: 0f,
+                        receiptRight = box?.get(2) ?: 0f,
+                        receiptBottom = box?.get(3) ?: 0f,
                         curlScore = 0.1f,
                         sharpness = 0.8f,
                     ),
                 )
             }.getOrNull()
-            if (state != null) onState(state)
+            if (state != null) {
+                onState(state, box, upright.first.toFloat(), upright.second.toFloat())
+            }
         }
         .addOnCompleteListener { image.close() }
+}
+
+/** Bright slip against a darker surround. Null when no compact region is found. */
+private fun brightReceiptBox(image: ImageProxy): FloatArray? {
+    val plane = image.planes.firstOrNull() ?: return null
+    val buffer = plane.buffer
+    val width = image.width
+    val height = image.height
+    val rotation = image.imageInfo.rotationDegrees
+    val upright = uprightSize(width, height, rotation)
+    val rowStride = plane.rowStride
+    var minX = upright.first
+    var minY = upright.second
+    var maxX = 0
+    var maxY = 0
+    var hits = 0
+    var y = 0
+    while (y < height) {
+        var x = 0
+        while (x < width) {
+            val value = buffer.get(y * rowStride + x).toInt() and 0xFF
+            if (value > 170) {
+                val point = uprightPoint(x.toFloat(), y.toFloat(), width, height, rotation)
+                val ux = point.first.toInt()
+                val uy = point.second.toInt()
+                if (ux < minX) minX = ux
+                if (uy < minY) minY = uy
+                if (ux > maxX) maxX = ux
+                if (uy > maxY) maxY = uy
+                hits++
+            }
+            x += 8
+        }
+        y += 8
+    }
+    if (hits < 30 || maxX <= minX || maxY <= minY) return null
+    return floatArrayOf(
+        minX / upright.first.toFloat(),
+        minY / upright.second.toFloat(),
+        maxX / upright.first.toFloat(),
+        maxY / upright.second.toFloat(),
+    )
+}
+
+private fun textUnion(fragments: List<OcrFragment>): FloatArray? {
+    if (fragments.isEmpty()) return null
+    return floatArrayOf(
+        fragments.minOf { it.left },
+        fragments.minOf { it.top },
+        fragments.maxOf { it.right },
+        fragments.maxOf { it.bottom },
+    )
 }
 
 private fun meanLuminance(image: ImageProxy): Float {
