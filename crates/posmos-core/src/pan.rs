@@ -12,8 +12,8 @@ pub struct PanScan {
 /// Scan `input` for 13–19 digit card sequences.
 ///
 /// Unmasked sequences are never returned. When a sequence is present, only the
-/// last four digits are retained. Mask characters (`*`, `X`, `x`, `#`) mark a
-/// sequence as already masked.
+/// last four digits are retained. A mask character (`*`, `X`, `x`, `#`) ends an
+/// unmasked digit span. It does not hide a full card number beside it.
 pub fn scan_pan(input: &str) -> PanScan {
     scan_pan_exempt(input, &[])
 }
@@ -22,72 +22,128 @@ fn is_exempt(exempt: &[bool], index: usize) -> bool {
     exempt.get(index).copied().unwrap_or(false)
 }
 
-/// Shared card scan. Exempt bytes are ignored and break a run, so detection and
-/// redaction see the same spans.
-fn scan_pan_exempt(input: &str, exempt: &[bool]) -> PanScan {
+/// Shared card scan. Exempt bytes are ignored and break a run.
+/// Returns the unmasked digit spans that redaction must hide.
+fn pan_spans(input: &str, exempt: &[bool]) -> (PanScan, Vec<Vec<usize>>) {
     let bytes = input.as_bytes();
-    let mut i = 0;
-    let mut found_unmasked = false;
+    let mut spans = Vec::new();
     let mut last4 = None;
+    let mut i = 0;
 
     while i < bytes.len() {
-        if is_exempt(exempt, i) || (!bytes[i].is_ascii_digit() && !is_pan_mask(bytes[i])) {
+        if is_exempt(exempt, i) || !bytes[i].is_ascii_digit() {
             i += 1;
             continue;
         }
-
         let start = i;
-        let mut digits = 0usize;
-        let mut masks = 0usize;
-        let mut last_digits = [0u8; 4];
-        let mut last_digit_count = 0usize;
+        while i < bytes.len() && !is_exempt(exempt, i) && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        let group: Vec<usize> = (start..i).collect();
+        if (13..=19).contains(&group.len()) {
+            spans.push(group);
+        }
+    }
 
-        while i < bytes.len() {
-            if is_exempt(exempt, i) {
-                break;
+    let mut i = 0;
+    while i < bytes.len() {
+        if is_exempt(exempt, i) || !bytes[i].is_ascii_digit() {
+            i += 1;
+            continue;
+        }
+        let mut positions = Vec::new();
+        let mut groups = 0usize;
+        loop {
+            groups += 1;
+            while i < bytes.len() && !is_exempt(exempt, i) && bytes[i].is_ascii_digit() {
+                positions.push(i);
+                i += 1;
             }
-            let b = bytes[i];
-            if b.is_ascii_digit() {
-                last_digits[last_digit_count % 4] = b;
-                last_digit_count += 1;
-                digits += 1;
-                i += 1;
-            } else if is_pan_mask(b) {
-                masks += 1;
-                i += 1;
-            } else if digits > 0
-                && is_pan_separator(b)
+            if i < bytes.len()
+                && !is_exempt(exempt, i)
+                && is_pan_separator(bytes[i])
                 && i + 1 < bytes.len()
                 && !is_exempt(exempt, i + 1)
-                && is_pan_body(bytes[i + 1])
+                && bytes[i + 1].is_ascii_digit()
             {
                 i += 1;
+                continue;
+            }
+            break;
+        }
+        if groups > 1 && (13..=19).contains(&positions.len()) {
+            spans.push(positions);
+        }
+    }
+
+    // Masked cards still contribute last4, but a mask ends the unmasked span.
+    let mut cursor = 0;
+    while cursor < bytes.len() {
+        if is_exempt(exempt, cursor)
+            || (!bytes[cursor].is_ascii_digit() && !is_pan_mask(bytes[cursor]))
+        {
+            cursor += 1;
+            continue;
+        }
+        let start = cursor;
+        let mut digits = Vec::new();
+        let mut masks = 0usize;
+        while cursor < bytes.len() {
+            if is_exempt(exempt, cursor) {
+                break;
+            }
+            let b = bytes[cursor];
+            if b.is_ascii_digit() {
+                digits.push(b);
+                cursor += 1;
+            } else if is_pan_mask(b) {
+                masks += 1;
+                cursor += 1;
+            } else if is_pan_separator(b)
+                && cursor + 1 < bytes.len()
+                && !is_exempt(exempt, cursor + 1)
+                && is_pan_body(bytes[cursor + 1])
+            {
+                cursor += 1;
             } else {
                 break;
             }
         }
-        let _ = start;
+        let span_len = cursor - start;
+        if masks > 0 && digits.len() + masks >= 12 && span_len >= 12 && digits.len() >= 4 {
+            let n = digits.len();
+            last4 = Some([digits[n - 4], digits[n - 3], digits[n - 2], digits[n - 1]]);
+        }
+        if cursor == start {
+            cursor += 1;
+        }
+    }
 
-        let span_len = i - start;
-        if (13..=19).contains(&digits) || (masks > 0 && digits + masks >= 12 && span_len >= 12) {
-            if last_digit_count >= 4 {
+    if last4.is_none() {
+        if let Some(span) = spans.last() {
+            if span.len() >= 4 {
+                let n = span.len();
                 last4 = Some([
-                    last_digits[(last_digit_count - 4) % 4],
-                    last_digits[(last_digit_count - 3) % 4],
-                    last_digits[(last_digit_count - 2) % 4],
-                    last_digits[(last_digit_count - 1) % 4],
+                    bytes[span[n - 4]],
+                    bytes[span[n - 3]],
+                    bytes[span[n - 2]],
+                    bytes[span[n - 1]],
                 ]);
-            }
-            if masks == 0 && (13..=19).contains(&digits) {
-                found_unmasked = true;
             }
         }
     }
 
-    PanScan {
-        found_unmasked,
-        last4,
-    }
+    (
+        PanScan {
+            found_unmasked: !spans.is_empty(),
+            last4,
+        },
+        spans,
+    )
+}
+
+fn scan_pan_exempt(input: &str, exempt: &[bool]) -> PanScan {
+    pan_spans(input, exempt).0
 }
 
 /// Redact unmasked 13–19 digit sequences in `buf` in place.
@@ -99,49 +155,18 @@ pub fn redact_pans_in_place(buf: &mut String) -> PanScan {
 }
 
 fn redact_pans_exempt(buf: &mut String, exempt: &[bool]) -> PanScan {
-    let scan = scan_pan_exempt(buf, exempt);
+    let (scan, spans) = pan_spans(buf, exempt);
     if !scan.found_unmasked {
         return scan;
     }
 
-    // Work on bytes: OCR payloads are treated as UTF-8, but PAN bodies are ASCII.
     let mut bytes = buf.as_bytes().to_vec();
-    let mut i = 0;
-    while i < bytes.len() {
-        if is_exempt(exempt, i) || !bytes[i].is_ascii_digit() {
-            i += 1;
-            continue;
-        }
-        let start = i;
-        let mut digit_positions = Vec::with_capacity(19);
-        while i < bytes.len() {
-            if is_exempt(exempt, i) {
-                break;
+    for positions in spans {
+        let keep_from = positions.len() - 4;
+        for (n, pos) in positions.iter().enumerate() {
+            if n < keep_from {
+                bytes[*pos] = b'*';
             }
-            let b = bytes[i];
-            if b.is_ascii_digit() {
-                digit_positions.push(i);
-                i += 1;
-            } else if is_pan_separator(b)
-                && i + 1 < bytes.len()
-                && !is_exempt(exempt, i + 1)
-                && bytes[i + 1].is_ascii_digit()
-            {
-                i += 1;
-            } else {
-                break;
-            }
-        }
-        if (13..=19).contains(&digit_positions.len()) {
-            let keep_from = digit_positions.len() - 4;
-            for (n, pos) in digit_positions.iter().enumerate() {
-                if n < keep_from {
-                    bytes[*pos] = b'*';
-                }
-            }
-        }
-        if i == start {
-            i += 1;
         }
     }
 
@@ -342,6 +367,30 @@ mod tests {
                 assert!(redacted.contains(uuid), "{redacted}");
             }
         }
+    }
+
+    #[test]
+    fn mask_character_does_not_hide_a_full_card_number() {
+        for raw in [
+            "4000000000000002 x",
+            "4000 0000 0000 0002 X",
+            "CARD x4000000000000002",
+            "000000******1234 4000000000000002",
+            "x 4000 0000 0000 0002 x",
+        ] {
+            assert!(contains_unmasked_pan(raw), "{raw}");
+            let redacted = crate::redact_ocr_text(raw.to_string());
+            assert!(!redacted.contains("4000000000000002"), "{redacted}");
+            assert!(!redacted.contains("4000 0000 0000 0002"), "{redacted}");
+        }
+        let mixed = crate::redact_ocr_text("000000******1234 4000000000000002".to_string());
+        assert!(mixed.contains("000000******1234"), "{mixed}");
+        let masked = scan_pan("000000******1234");
+        assert!(!masked.found_unmasked);
+        assert_eq!(masked.last4, Some(*b"1234"));
+        let visa = scan_pan("479012******1234");
+        assert!(!visa.found_unmasked);
+        assert_eq!(visa.last4, Some(*b"1234"));
     }
 
     #[test]
