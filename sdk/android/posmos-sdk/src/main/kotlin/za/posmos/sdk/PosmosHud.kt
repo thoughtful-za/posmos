@@ -5,6 +5,7 @@ import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -27,7 +28,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -35,8 +38,15 @@ import uniffi.posmos_core.GuidanceArrow
 import uniffi.posmos_core.ScanFrameState
 
 @Composable
-fun PosmosHud(state: ScanFrameState, recording: Boolean) {
+fun PosmosHud(
+    state: ScanFrameState,
+    recording: Boolean,
+    receiptBox: FloatArray? = null,
+    imageWidth: Float = 720f,
+    imageHeight: Float = 1280f,
+) {
     Box(Modifier.fillMaxSize()) {
+        ReceiptCorners(receiptBox, imageWidth, imageHeight)
         Column(
             modifier = Modifier.align(Alignment.Center),
             horizontalAlignment = Alignment.CenterHorizontally,
@@ -109,6 +119,47 @@ fun PosmosHud(state: ScanFrameState, recording: Boolean) {
                 )
                 Text("REC", color = PosmosTheme.Danger, fontWeight = FontWeight.Bold, fontSize = 12.sp)
             }
+        }
+    }
+}
+
+@Composable
+private fun ReceiptCorners(box: FloatArray?, imageWidth: Float, imageHeight: Float) {
+    Canvas(Modifier.fillMaxSize()) {
+        val source = box ?: floatArrayOf(0.22f, 0.18f, 0.78f, 0.86f)
+        val mapped = fillCenterRect(
+            source[0],
+            source[1],
+            source[2],
+            source[3],
+            imageWidth.coerceAtLeast(1f),
+            imageHeight.coerceAtLeast(1f),
+            size.width,
+            size.height,
+        )
+        val length = 28.dp.toPx()
+        val stroke = 4.dp.toPx()
+        val corners = listOf(
+            Offset(mapped[0], mapped[1]) to (Offset(1f, 0f) to Offset(0f, 1f)),
+            Offset(mapped[2], mapped[1]) to (Offset(-1f, 0f) to Offset(0f, 1f)),
+            Offset(mapped[0], mapped[3]) to (Offset(1f, 0f) to Offset(0f, -1f)),
+            Offset(mapped[2], mapped[3]) to (Offset(-1f, 0f) to Offset(0f, -1f)),
+        )
+        for ((origin, arms) in corners) {
+            drawLine(
+                color = PosmosTheme.Sky,
+                start = origin + Offset(arms.first.x * length, arms.first.y * length),
+                end = origin,
+                strokeWidth = stroke,
+                cap = StrokeCap.Square,
+            )
+            drawLine(
+                color = PosmosTheme.Sky,
+                start = origin,
+                end = origin + Offset(arms.second.x * length, arms.second.y * length),
+                strokeWidth = stroke,
+                cap = StrokeCap.Square,
+            )
         }
     }
 }

@@ -33,9 +33,27 @@ class ReceiptTextTest {
     @Test
     fun portraitRotationUsesUprightSize() {
         assertEquals(1080 to 1920, uprightSize(1920, 1080, 90))
-        val point = uprightPoint(0f, 0f, 1920, 1080, 90)
-        assertEquals(0f, point.first)
-        assertEquals(1920f, point.second)
+        val width = 1920
+        val height = 1080
+        val corners = listOf(
+            0f to 0f,
+            width.toFloat() to 0f,
+            0f to height.toFloat(),
+            width.toFloat() to height.toFloat(),
+        )
+        val rotated90 = corners.map { uprightPoint(it.first, it.second, width, height, 90) }
+        assertEquals(listOf(1080f to 0f, 1080f to 1920f, 0f to 0f, 0f to 1920f), rotated90)
+        val rotated270 = corners.map { uprightPoint(it.first, it.second, width, height, 270) }
+        assertEquals(listOf(0f to 1920f, 0f to 0f, 1080f to 1920f, 1080f to 0f), rotated270)
+    }
+
+    @Test
+    fun brightDeskDoesNotReplaceTheTextBox() {
+        val text = floatArrayOf(0.30f, 0.20f, 0.70f, 0.80f)
+        val desk = floatArrayOf(0.01f, 0.01f, 0.99f, 0.99f)
+        val chosen = chooseReceiptBox(desk, text)!!
+        assertEquals(0.27f, chosen[0], 0.001f)
+        assertEquals(0.83f, chosen[3], 0.001f)
     }
 
     @Test

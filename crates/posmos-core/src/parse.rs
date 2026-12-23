@@ -235,11 +235,26 @@ fn extract_token(text: &str, labels: &[&str], kind: TokenKind) -> Option<String>
                     (Some(prev), None) => Some(prev),
                     (None, Some(next)) => Some(next),
                     (Some(prev), Some(next)) if prev == next => Some(prev),
-                    (Some(prev), Some(next)) => match neighbour_prefers_next(&lines) {
-                        Some(true) => Some(next),
-                        Some(false) => Some(prev),
-                        None => None,
-                    },
+                    (Some(prev), Some(next)) => {
+                        let next_then_label = lines
+                            .get(index + 2)
+                            .is_none_or(|line| line_starts_with_label(line));
+                        let prev_after_label =
+                            index >= 2 && line_starts_with_label(&lines[index - 2]);
+                        if next_then_label && !prev_after_label {
+                            Some(next)
+                        } else if prev_after_label && !next_then_label {
+                            Some(prev)
+                        } else {
+                            match layout_prefers_next(&lines)
+                                .or_else(|| neighbour_prefers_next(&lines))
+                            {
+                                Some(true) => Some(next),
+                                Some(false) => Some(prev),
+                                None => None,
+                            }
+                        }
+                    }
                     (None, None) => None,
                 }
             };
@@ -273,6 +288,30 @@ fn extract_uti(text: &str, labels: &[&str]) -> Option<String> {
     }
     if found.len() == 1 {
         found.pop()
+    } else {
+        None
+    }
+}
+
+/// Label, value, label is the usual printed order. Value, label, value is the reverse.
+fn layout_prefers_next(lines: &[String]) -> Option<bool> {
+    let mut label_value_label = 0;
+    let mut value_label_value = 0;
+    for index in 0..lines.len().saturating_sub(2) {
+        let first_label = line_starts_with_label(&lines[index]);
+        let second_label = line_starts_with_label(&lines[index + 1]);
+        let third_label = line_starts_with_label(&lines[index + 2]);
+        if first_label && !second_label && third_label {
+            label_value_label += 1;
+        }
+        if !first_label && second_label && !third_label {
+            value_label_value += 1;
+        }
+    }
+    if label_value_label > value_label_value {
+        Some(true)
+    } else if value_label_value > label_value_label {
+        Some(false)
     } else {
         None
     }
@@ -344,7 +383,7 @@ fn token_valid(token: &str, kind: TokenKind) -> bool {
                 && token.bytes().all(|b| b.is_ascii_alphanumeric())
         }
         TokenKind::Auth => {
-            (4..=12).contains(&token.len())
+            (4..=8).contains(&token.len())
                 && token.bytes().any(|b| b.is_ascii_digit())
                 && token.bytes().all(|b| b.is_ascii_alphanumeric())
         }
@@ -485,18 +524,39 @@ fn uuid_in(raw: &str) -> Option<String> {
     }
 }
 
+fn uuid_fragment_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    !trimmed.is_empty()
+        && trimmed.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+        && trimmed.bytes().any(|b| b.is_ascii_hexdigit())
+}
+
 fn uuids_in_text(text: &str) -> Vec<String> {
+    let lines: Vec<&str> = text.lines().map(str::trim).collect();
     let mut joined = String::new();
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if joined.ends_with('-') {
-            joined.push_str(trimmed);
-        } else {
-            if !joined.is_empty() {
-                joined.push('\n');
+    let mut index = 0;
+    while index < lines.len() {
+        if uuid_fragment_line(lines[index]) {
+            let mut combined = lines[index].to_string();
+            let mut cursor = index + 1;
+            while cursor < lines.len() && uuid_fragment_line(lines[cursor]) && combined.len() < 36 {
+                combined.push_str(lines[cursor]);
+                cursor += 1;
             }
-            joined.push_str(trimmed);
+            if uuid_shaped(&combined) {
+                if !joined.is_empty() {
+                    joined.push('\n');
+                }
+                joined.push_str(&combined);
+                index = cursor;
+                continue;
+            }
         }
+        if !joined.is_empty() {
+            joined.push('\n');
+        }
+        joined.push_str(lines[index]);
+        index += 1;
     }
     let mut found = Vec::new();
     let bytes = joined.as_bytes();
@@ -555,9 +615,20 @@ fn line_starts_with_label(line: &str) -> bool {
         "OPERATOR ID",
         "OPERATOR",
         "VERSION",
+        "APP VERSION",
         "PURCHASE",
         "BATCH",
         "AID",
+        "APPLICATION",
+        "TVR",
+        "TSI",
+        "CVM",
+        "MERCHANT COPY",
+        "CUSTOMER COPY",
+        "SIGNATURE",
+        "APPROVED",
+        "DECLINED",
+        "VISA CARD",
         "UTI",
         "RRN",
         "TSN",

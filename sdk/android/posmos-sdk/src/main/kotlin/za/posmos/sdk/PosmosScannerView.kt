@@ -100,6 +100,9 @@ fun PosmosScannerView(
     var activeRecording by remember { mutableStateOf<Recording?>(null) }
     var submitting by remember { mutableStateOf(false) }
     var imageCapture by remember { mutableStateOf<ImageCapture?>(null) }
+    var receiptBox by remember { mutableStateOf<FloatArray?>(null) }
+    var uprightWidth by remember { mutableStateOf(720f) }
+    var uprightHeight by remember { mutableStateOf(1280f) }
 
     val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
 
@@ -154,9 +157,12 @@ fun PosmosScannerView(
                             image = image,
                             engine = engine,
                             recognizer = recognizer,
-                            onState = { state ->
+                            onState = { state, box, imageW, imageH ->
                                 previewView.post {
                                     hud = state
+                                    receiptBox = smoothBox(receiptBox, box)
+                                    uprightWidth = imageW
+                                    uprightHeight = imageH
                                     camera?.cameraControl?.enableTorch(state.torchRecommended)
                                     if (state.receiptLocked && state.parsedReceipt != null && !submitting) {
                                         submitting = true
@@ -233,7 +239,13 @@ fun PosmosScannerView(
                 },
             )
         } else {
-            PosmosHud(state = hud, recording = recording)
+            PosmosHud(
+                state = hud,
+                recording = recording,
+                receiptBox = receiptBox,
+                imageWidth = uprightWidth,
+                imageHeight = uprightHeight,
+            )
         }
     }
 }
@@ -242,7 +254,7 @@ private fun processFrame(
     image: ImageProxy,
     engine: HudEngine,
     recognizer: com.google.mlkit.vision.text.TextRecognizer,
-    onState: (ScanFrameState) -> Unit,
+    onState: (ScanFrameState, FloatArray?, Float, Float) -> Unit,
 ) {
     val media = image.image
     if (media == null) {
@@ -270,7 +282,8 @@ private fun processFrame(
             }
             val rebuilt = if (fragments.isEmpty()) text.text else rebuildRows(fragments)
             val redacted = redactOcrText(rebuilt)
-            val box = brightReceiptBox(image, fragments)
+            val upright = uprightSize(image.width, image.height, image.imageInfo.rotationDegrees)
+            val box = chooseReceiptBox(brightReceiptBox(image), textUnion(fragments))
             val state = runCatching {
                 engine.processFrame(
                     ScanFrameInput(
@@ -285,14 +298,16 @@ private fun processFrame(
                     ),
                 )
             }.getOrNull()
-            if (state != null) onState(state)
+            if (state != null) {
+                onState(state, box, upright.first.toFloat(), upright.second.toFloat())
+            }
         }
         .addOnCompleteListener { image.close() }
 }
 
 /** Bright slip against a darker surround. Null when no compact region is found. */
-private fun brightReceiptBox(image: ImageProxy, fragments: List<OcrFragment>): FloatArray? {
-    val plane = image.planes.firstOrNull() ?: return textUnion(fragments)
+private fun brightReceiptBox(image: ImageProxy): FloatArray? {
+    val plane = image.planes.firstOrNull() ?: return null
     val buffer = plane.buffer
     val width = image.width
     val height = image.height
@@ -323,7 +338,7 @@ private fun brightReceiptBox(image: ImageProxy, fragments: List<OcrFragment>): F
         }
         y += 8
     }
-    if (hits < 30 || maxX <= minX || maxY <= minY) return textUnion(fragments)
+    if (hits < 30 || maxX <= minX || maxY <= minY) return null
     return floatArrayOf(
         minX / upright.first.toFloat(),
         minY / upright.second.toFloat(),

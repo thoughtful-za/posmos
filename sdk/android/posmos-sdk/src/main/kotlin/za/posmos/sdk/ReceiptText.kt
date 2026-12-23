@@ -43,14 +43,55 @@ fun uprightSize(width: Int, height: Int, rotationDegrees: Int): Pair<Int, Int> {
     return if (rotationDegrees == 90 || rotationDegrees == 270) height to width else width to height
 }
 
-/** Map a buffer pixel into the upright image ML Kit reports. */
+/**
+ * Map a buffer pixel into the upright image ML Kit reports.
+ * rotationDegrees is the clockwise rotation that makes the buffer upright.
+ * For 90, buffer (0, 0) lands at the top-right: (height - y, x).
+ */
 fun uprightPoint(x: Float, y: Float, width: Int, height: Int, rotationDegrees: Int): Pair<Float, Float> {
     return when (rotationDegrees) {
-        90 -> y to (width - x)
+        90 -> (height - y) to x
         180 -> (width - x) to (height - y)
-        270 -> (height - y) to x
+        270 -> y to (width - x)
         else -> x to y
     }
+}
+
+fun boxArea(box: FloatArray): Float {
+    return (box[2] - box[0]).coerceAtLeast(0f) * (box[3] - box[1]).coerceAtLeast(0f)
+}
+
+fun padBox(box: FloatArray, margin: Float): FloatArray {
+    return floatArrayOf(
+        (box[0] - margin).coerceAtLeast(0f),
+        (box[1] - margin).coerceAtLeast(0f),
+        (box[2] + margin).coerceAtMost(1f),
+        (box[3] + margin).coerceAtMost(1f),
+    )
+}
+
+/**
+ * Prefer the text union unless the bright region tightly encloses that text.
+ * A lamp or a white desk otherwise stretches the bright box to the whole frame.
+ */
+fun chooseReceiptBox(bright: FloatArray?, text: FloatArray?): FloatArray? {
+    if (text == null) {
+        return if (bright != null && boxArea(bright) < 0.80f) bright else null
+    }
+    val padded = padBox(text, 0.03f)
+    if (bright == null) return padded
+    val encloses = bright[0] <= text[0] + 0.01f &&
+        bright[1] <= text[1] + 0.01f &&
+        bright[2] >= text[2] - 0.01f &&
+        bright[3] >= text[3] - 0.01f
+    val tight = boxArea(bright) <= boxArea(text) * 2.4f && boxArea(bright) < 0.80f
+    return if (encloses && tight) bright else padded
+}
+
+fun smoothBox(previous: FloatArray?, next: FloatArray?, amount: Float = 0.35f): FloatArray? {
+    if (next == null) return null
+    if (previous == null || previous.size != 4) return next
+    return FloatArray(4) { index -> previous[index] + (next[index] - previous[index]) * amount }
 }
 
 /** FILL_CENTER preview mapping, matching PreviewView's default scale type. */

@@ -3,47 +3,51 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
+
+EXPECTED='locked=true time=2026-12-18T23:32:10 terminal=12345678 uti=11b5b3d2-7c4f-4aed-9461-95b14c5dac36 rrn=04AbCd001005 auth=123456 response=00 amount=30000'
+
+# Compare the whole line. A substring check can pass a wrong UTI when the time matches.
+line_is_exact() {
+  local parsed="$1"
+  if [[ "$parsed" == "$EXPECTED" ]]; then
+    return 0
+  fi
+  return 1
+}
+
+self_test() {
+  local wrong_uti='locked=true time=2026-12-18T23:32:10 terminal=12345678 uti=SupervisorId rrn=04AbCd001005 auth=123456 response=00 amount=30000'
+  local wrong_rrn='locked=true time=2026-12-18T23:32:10 terminal=12345678 uti=11b5b3d2-7c4f-4aed-9461-95b14c5dac36 rrn=95b14c5dac36 auth=123456 response=00 amount=30000'
+  if line_is_exact "$wrong_uti"; then
+    echo "self-test failed: wrong uti was accepted" >&2
+    exit 1
+  fi
+  if line_is_exact "$wrong_rrn"; then
+    echo "self-test failed: wrong rrn was accepted" >&2
+    exit 1
+  fi
+  if ! line_is_exact "$EXPECTED"; then
+    echo "self-test failed: the exact line was rejected" >&2
+    exit 1
+  fi
+  echo "self-test passed"
+}
+
+self_test
+
 swiftc -O -parse-as-library scripts/vision-receipt-test.swift sdk/ios/Sources/PosmosSDK/OcrRows.swift -o /tmp/vision-receipt-test -framework AppKit -framework Vision -framework CoreImage
 cargo build -p posmos-core --bin hud-frames >/dev/null
 
-expect_exact() {
-  local variant="$1"
-  local text="$2"
-  local parsed
-  parsed="$(printf '%s' "$text" | cargo run -q -p posmos-core --bin hud-frames)"
-  echo "$variant $parsed"
-  echo "$parsed" | grep -q 'locked=true'
-  echo "$parsed" | grep -q 'uti=11b5b3d2-7c4f-4aed-9461-95b14c5dac36'
-  echo "$parsed" | grep -q 'rrn=04AbCd001005'
-  echo "$parsed" | grep -q 'terminal=12345678'
-  echo "$parsed" | grep -q 'auth=123456'
-  echo "$parsed" | grep -q 'response=00'
-  echo "$parsed" | grep -q 'amount=30000'
-  echo "$parsed" | grep -q 'time=2026-12-18T23:32:10'
-}
-
-expect_exact_or_unlocked() {
-  local variant="$1"
-  local text="$2"
-  local parsed
-  parsed="$(printf '%s' "$text" | cargo run -q -p posmos-core --bin hud-frames)"
-  echo "$variant $parsed"
-  if echo "$parsed" | grep -q 'locked=true'; then
-    echo "$parsed" | grep -q 'uti=11b5b3d2-7c4f-4aed-9461-95b14c5dac36'
-    echo "$parsed" | grep -q 'rrn=04AbCd001005'
-    echo "$parsed" | grep -q 'terminal=12345678'
-    echo "$parsed" | grep -q 'auth=123456'
-    echo "$parsed" | grep -q 'response=00'
-    echo "$parsed" | grep -q 'amount=30000'
-    echo "$parsed" | grep -q 'time=2026-12-18T23:32:10'
-  else
-    echo "$variant did not lock"
-  fi
+run_hud() {
+  local text="$1"
+  printf '%s' "$text" | cargo run -q -p posmos-core --bin hud-frames
 }
 
 for variant in clean-90 clean-70 rotated contrast monitor blur; do
   text="$(/tmp/vision-receipt-test "$variant")"
-  if ! expect_exact "$variant" "$text"; then
+  parsed="$(run_hud "$text")"
+  echo "$variant $parsed"
+  if ! line_is_exact "$parsed"; then
     echo "OCR TEXT for $variant:"
     printf '%s\n' "$text"
     exit 1
@@ -52,9 +56,18 @@ done
 
 for variant in clean-50 blur-50; do
   text="$(/tmp/vision-receipt-test "$variant")"
-  if ! expect_exact_or_unlocked "$variant" "$text"; then
-    echo "OCR TEXT for $variant:"
-    printf '%s\n' "$text"
+  parsed="$(run_hud "$text")"
+  echo "$variant $parsed"
+  if [[ "$parsed" == locked=true* ]]; then
+    if ! line_is_exact "$parsed"; then
+      echo "OCR TEXT for $variant:"
+      printf '%s\n' "$text"
+      exit 1
+    fi
+  elif [[ "$parsed" == locked=false* ]]; then
+    echo "$variant did not lock"
+  else
+    echo "unexpected output for $variant: $parsed" >&2
     exit 1
   fi
 done

@@ -393,6 +393,49 @@ fn slip_a_locks_the_real_uuid_not_a_neighbour() {
 }
 
 #[test]
+fn vision_split_uuid_and_following_values_lock() {
+    let text = "\
+EXAMPLE PTY LTD
+18-12-2026
+23:32:10
+Version:
+1.02.03
+Merchant:
+100000001234567
+Terminal:
+12345678
+Merchant Copy
+Approved
+Operator Id:
+N/A
+SupervisorId:
+N/A
+UTI:
+11b5b3d2-7c4f-4aed-946
+1-
+95b14c5dac36
+RRN:
+04AbCd001005
+Auth Code:
+123456
+Response Code:
+00
+TSN: 5
+Batch:1
+Visa Card
+479012******1234
+Total:
+R 300.00
+Purchase
+R 300.00
+AID:
+A0000000031010
+";
+    let receipt = parse_receipt(text).expect("split uuid");
+    assert_exact_or_none(&receipt);
+}
+
+#[test]
 fn slip_a_values_on_the_following_line() {
     let text = "\
 EXAMPLE PTY LTD
