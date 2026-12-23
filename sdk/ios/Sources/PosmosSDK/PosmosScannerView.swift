@@ -108,9 +108,9 @@ final class ScannerModel: NSObject, ObservableObject, CameraSessionDelegate {
             guard granted, let self else { return }
             do {
                 try self.camera.configure()
+                // start() begins recording only after the session is running.
                 self.camera.start()
                 DispatchQueue.main.async {
-                    self.camera.startRecording()
                     self.isRecording = true
                 }
             } catch {
