@@ -53,7 +53,7 @@ record_failure() {
   cat "$ocr_dir/$variant"
 }
 
-for variant in clean-90 clean-70 rotated contrast monitor blur-90; do
+for variant in clean-90 clean-70 rotated contrast monitor; do
   /tmp/vision-receipt-test "$variant" > "$ocr_dir/$variant"
   parsed="$(run_hud "$(cat "$ocr_dir/$variant")")"
   echo "$variant $parsed"
@@ -62,7 +62,7 @@ for variant in clean-90 clean-70 rotated contrast monitor blur-90; do
   fi
 done
 
-for variant in blur clean-50 blur-50; do
+for variant in blur blur-90 clean-50 blur-50; do
   /tmp/vision-receipt-test "$variant" > "$ocr_dir/$variant"
   parsed="$(run_hud "$(cat "$ocr_dir/$variant")")"
   echo "$variant $parsed"

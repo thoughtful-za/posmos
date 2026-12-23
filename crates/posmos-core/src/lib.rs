@@ -15,7 +15,10 @@ mod validate;
 
 pub use error::PosmosError;
 pub use hud::{FieldLocks, GuidanceArrow, HudEngine, ScanFrameInput, ScanFrameState};
-pub use pan::{contains_unmasked_pan, redact_pans_in_place, scan_pan, MAX_OCR_BYTES};
+pub use pan::{
+    contains_unmasked_pan, contains_unmasked_pan_in_ocr, dedup_key_exempt, redact_pans_in_place,
+    scan_pan, uuid_field_exempt, MAX_OCR_BYTES,
+};
 pub use parse::{extract_partial, parse_receipt, parse_receipt_with_profile};
 pub use profile::{profile_for, ReceiptProfile, ReceiptProfileId};
 pub use receipt::{ParsedReceipt, PartialReceipt};
@@ -35,7 +38,7 @@ pub fn parse_receipt_ffi(
 #[uniffi::export]
 pub fn redact_ocr_text(ocr_text: String) -> String {
     let mut buf = ocr_text;
-    let _ = redact_pans_in_place(&mut buf);
+    let _ = pan::redact_ocr_pans_in_place(&mut buf);
     buf
 }
 

@@ -56,6 +56,24 @@ fn dedup_key_is_deterministic() {
 }
 
 #[test]
+fn wrapped_uti_with_a_long_digit_run_is_read_exactly() {
+    let text = "\
+EXAMPLE PTY LTD
+18-12-2026 23:32:10
+Terminal: 12345678
+UTI:
+12345678-9012-4aaa-
+8000-000000000001
+RRN: 04AbCd001005
+Auth Code: 123456
+Response Code: 00
+Total: R 300.00
+";
+    let receipt = parse_receipt(text).expect("wrapped digit run");
+    assert_eq!(receipt.uti, "12345678-9012-4aaa-8000-000000000001");
+}
+
+#[test]
 fn redacts_full_pan_and_never_returns_it() {
     let raw = SYNTHETIC_RECEIPT.replace("000000******1234", "0000000000001234");
     assert!(contains_unmasked_pan(&raw));

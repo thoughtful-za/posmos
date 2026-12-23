@@ -1,7 +1,5 @@
 use crate::error::PosmosError;
-use crate::pan::{
-    contains_unmasked_pan, last4_to_string, redact_pans_in_place, scan_pan, MAX_OCR_BYTES,
-};
+use crate::pan::{contains_unmasked_pan_in_ocr, last4_to_string, scan_pan, MAX_OCR_BYTES};
 use crate::profile::{profile_for, ReceiptProfile, ReceiptProfileId};
 use crate::receipt::{ParsedReceipt, PartialReceipt};
 use crate::validate::{compute_dedup_key, validate_partial};
@@ -34,8 +32,8 @@ pub fn extract_partial(
     }
 
     let mut sanitized = ocr_text.to_string();
-    let pan_scan = redact_pans_in_place(&mut sanitized);
-    if contains_unmasked_pan(&sanitized) {
+    let pan_scan = crate::pan::redact_ocr_pans_in_place(&mut sanitized);
+    if contains_unmasked_pan_in_ocr(&sanitized) {
         sanitized.clear();
         return Err(PosmosError::UnmaskedPan);
     }
