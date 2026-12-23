@@ -74,7 +74,7 @@ func render(variant: String) -> CGImage? {
     let frame = NSSize(width: 1080, height: 1920)
     let fill: CGFloat
     switch variant {
-    case "clean-90": fill = 0.90
+    case "clean-90", "blur-90": fill = 0.90
     case "clean-50", "blur-50": fill = 0.50
     default: fill = 0.70
     }
@@ -163,7 +163,7 @@ func render(variant: String) -> CGImage? {
     if variant == "monitor" {
         cg = perspective(cg) ?? cg
     }
-    if variant == "blur" || variant == "blur-50" {
+    if variant == "blur" || variant == "blur-90" || variant == "blur-50" {
         cg = gaussian(cg, radius: variant == "blur-50" ? 2.4 : 1.2) ?? cg
     }
     return cg

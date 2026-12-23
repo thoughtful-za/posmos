@@ -43,31 +43,57 @@ run_hud() {
   printf '%s' "$text" | cargo run -q -p posmos-core --bin hud-frames
 }
 
-for variant in clean-90 clean-70 rotated contrast monitor blur; do
-  text="$(/tmp/vision-receipt-test "$variant")"
-  parsed="$(run_hud "$text")"
+failed=0
+ocr_dir="$(mktemp -d)"
+
+record_failure() {
+  local variant="$1"
+  failed=1
+  echo "OCR TEXT for $variant:"
+  cat "$ocr_dir/$variant"
+}
+
+for variant in clean-90 clean-70 rotated contrast monitor blur-90; do
+  /tmp/vision-receipt-test "$variant" > "$ocr_dir/$variant"
+  parsed="$(run_hud "$(cat "$ocr_dir/$variant")")"
   echo "$variant $parsed"
   if ! line_is_exact "$parsed"; then
-    echo "OCR TEXT for $variant:"
-    printf '%s\n' "$text"
-    exit 1
+    record_failure "$variant"
   fi
 done
 
-for variant in clean-50 blur-50; do
-  text="$(/tmp/vision-receipt-test "$variant")"
-  parsed="$(run_hud "$text")"
+for variant in blur clean-50 blur-50; do
+  /tmp/vision-receipt-test "$variant" > "$ocr_dir/$variant"
+  parsed="$(run_hud "$(cat "$ocr_dir/$variant")")"
   echo "$variant $parsed"
   if [[ "$parsed" == locked=true* ]]; then
     if ! line_is_exact "$parsed"; then
-      echo "OCR TEXT for $variant:"
-      printf '%s\n' "$text"
-      exit 1
+      record_failure "$variant"
     fi
   elif [[ "$parsed" == locked=false* ]]; then
     echo "$variant did not lock"
   else
     echo "unexpected output for $variant: $parsed" >&2
-    exit 1
+    failed=1
   fi
 done
+
+focus_parsed="$(
+  {
+    cat "$ocr_dir/blur"
+    printf '\n---POSMOS-FRAME---\n'
+    cat "$ocr_dir/clean-70"
+  } | cargo run -q -p posmos-core --bin hud-frames -- --focus
+)"
+echo "focus-sequence $focus_parsed"
+if ! line_is_exact "$focus_parsed"; then
+  failed=1
+  echo "OCR TEXT for focus blur:"
+  cat "$ocr_dir/blur"
+  echo "OCR TEXT for focus clean-70:"
+  cat "$ocr_dir/clean-70"
+fi
+
+if [[ "$failed" -ne 0 ]]; then
+  exit 1
+fi
