@@ -34,7 +34,12 @@ public struct PosmosScannerView: View {
                     }
                 )
             } else {
-                PosmosHUDView(state: model.hudState, recording: model.isRecording, receiptBox: model.receiptBox)
+                PosmosHUDView(
+                    state: model.hudState,
+                    recording: model.isRecording,
+                    receiptQuad: model.receiptQuad,
+                    imageSize: model.imageSize
+                )
             }
         }
         .onAppear { model.start() }
@@ -91,7 +96,8 @@ final class ScannerModel: NSObject, ObservableObject, CameraSessionDelegate {
     )
     @Published var completion: PosmosScanResult?
     @Published var isRecording = false
-    @Published var receiptBox: CGRect?
+    @Published var receiptQuad: ReceiptQuad?
+    @Published var imageSize = CGSize(width: 1080, height: 1920)
     @Published var showFaultCamera = false
     @Published var clientConfig: PosmosClientConfig?
 
@@ -144,11 +150,13 @@ final class ScannerModel: NSObject, ObservableObject, CameraSessionDelegate {
         didOutput ocrText: String,
         luminance: Float,
         sharpness: Float,
-        receiptBox: CGRect?
+        receiptQuad: ReceiptQuad?,
+        imageSize: CGSize
     ) {
-        self.receiptBox = receiptBox
+        self.receiptQuad = receiptQuad
+        self.imageSize = imageSize
         camera.setTorch(enabled: hudState.torchRecommended)
-        let box = receiptBox ?? .zero
+        let box = receiptQuad?.bounds ?? .zero
         let input = ScanFrameInput(
             ocrText: ocrText,
             meanLuminance: luminance,
@@ -165,14 +173,11 @@ final class ScannerModel: NSObject, ObservableObject, CameraSessionDelegate {
         if state.receiptLocked, let receipt = state.parsedReceipt, !submitting {
             submitting = true
             pendingReceipt = receipt
-            if isRecording {
-                camera.stopRecording()
-                // If recording already ended, the delegate will not fire again.
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
-                    self?.submitPendingIfNeeded()
-                }
-            } else {
-                submitPendingIfNeeded()
+            // REC is set only after recording really starts. Stop still submits once
+            // if the lock arrives before that callback, or if recording never started.
+            camera.stopRecording()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+                self?.submitPendingIfNeeded()
             }
         }
     }

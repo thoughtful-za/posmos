@@ -47,7 +47,7 @@ pub fn extract_partial(
     let mut partial = PartialReceipt {
         date_time: extract_datetime(&normalized, profile),
         terminal_id: extract_token(&normalized, profile.terminal_labels, TokenKind::Terminal),
-        uti: extract_token(&normalized, profile.uti_labels, TokenKind::Uti),
+        uti: extract_uti(&normalized, profile.uti_labels),
         rrn: extract_token(&normalized, profile.rrn_labels, TokenKind::Rrn),
         auth_code: extract_token(&normalized, profile.auth_labels, TokenKind::Auth),
         response_code: extract_response_code(&normalized, profile),
@@ -117,7 +117,7 @@ fn extract_datetime(text: &str, profile: &ReceiptProfile) -> Option<String> {
 }
 
 fn extract_response_code(text: &str, profile: &ReceiptProfile) -> Option<String> {
-    if let Some(raw) = find_label_value(text, profile.response_labels) {
+    for raw in label_candidates(text, profile.response_labels) {
         if let Some(code) = first_response_code(&raw) {
             return Some(code);
         }
@@ -192,40 +192,161 @@ fn extract_masked_last4(
 #[derive(Clone, Copy)]
 enum TokenKind {
     Terminal,
-    Uti,
     Rrn,
     Auth,
     Tsn,
 }
 
 fn extract_token(text: &str, labels: &[&str], kind: TokenKind) -> Option<String> {
-    let raw = find_label_value(text, labels)?;
-    let token = if matches!(kind, TokenKind::Uti) {
-        join_uti(&raw)?
+    let lines: Vec<String> = text.lines().map(|line| line.trim().to_string()).collect();
+    let uti = if matches!(kind, TokenKind::Rrn) {
+        extract_uti(text, &["UTI"])
     } else {
-        first_token(&raw)?
+        None
     };
-    if token_valid(&token, kind) {
+    let shaped = |raw: &str| -> Option<String> {
+        let token = first_token(raw)?;
+        if !token_valid(&token, kind) {
+            return None;
+        }
+        if let Some(uti) = &uti {
+            if uti.contains(&token) || token.contains(uti) {
+                return None;
+            }
+        }
         Some(token)
+    };
+    let mut found = Vec::new();
+    for label in labels {
+        for (index, line) in lines.iter().enumerate() {
+            let Some(after) = strip_label_prefix(line, label) else {
+                continue;
+            };
+            let inline = after.trim_start_matches([' ', ':', '#', '=', '-']).trim();
+            let chosen = if !inline.is_empty() {
+                shaped(inline)
+            } else {
+                let prev = index
+                    .checked_sub(1)
+                    .and_then(|i| lines.get(i))
+                    .and_then(|line| shaped(line));
+                let next = lines.get(index + 1).and_then(|line| shaped(line));
+                match (prev, next) {
+                    (Some(prev), None) => Some(prev),
+                    (None, Some(next)) => Some(next),
+                    (Some(prev), Some(next)) if prev == next => Some(prev),
+                    (Some(prev), Some(next)) => match neighbour_prefers_next(&lines) {
+                        Some(true) => Some(next),
+                        Some(false) => Some(prev),
+                        None => None,
+                    },
+                    (None, None) => None,
+                }
+            };
+            if let Some(token) = chosen {
+                if !found.iter().any(|seen| seen == &token) {
+                    found.push(token);
+                }
+            }
+        }
+    }
+    if found.len() == 1 {
+        found.pop()
+    } else {
+        None
+    }
+}
+
+fn extract_uti(text: &str, labels: &[&str]) -> Option<String> {
+    let mut found = Vec::new();
+    for raw in label_candidates(text, labels) {
+        if let Some(uuid) = uuid_in(&raw) {
+            if !found.iter().any(|seen| seen == &uuid) {
+                found.push(uuid);
+            }
+        }
+    }
+    for uuid in uuids_in_text(text) {
+        if !found.iter().any(|seen| seen == &uuid) {
+            found.push(uuid);
+        }
+    }
+    if found.len() == 1 {
+        found.pop()
+    } else {
+        None
+    }
+}
+
+/// When both neighbours fit a field, use the order proven by a field that had only one fit.
+fn neighbour_prefers_next(lines: &[String]) -> Option<bool> {
+    let kinds = [
+        (&["TERMINAL ID", "TERMINAL"][..], TokenKind::Terminal),
+        (&["RRN"][..], TokenKind::Rrn),
+        (&["AUTH CODE"][..], TokenKind::Auth),
+    ];
+    let mut next_wins = 0;
+    let mut prev_wins = 0;
+    for (labels, kind) in kinds {
+        for (index, line) in lines.iter().enumerate() {
+            let alone = labels.iter().any(|label| {
+                strip_label_prefix(line, label).is_some_and(|after| {
+                    after
+                        .trim_start_matches([' ', ':', '#', '=', '-'])
+                        .trim()
+                        .is_empty()
+                })
+            });
+            if !alone {
+                continue;
+            }
+            let prev_fits = index
+                .checked_sub(1)
+                .and_then(|i| lines.get(i))
+                .and_then(|value| first_token(value))
+                .is_some_and(|token| token_valid(&token, kind));
+            let next_fits = lines
+                .get(index + 1)
+                .and_then(|value| first_token(value))
+                .is_some_and(|token| token_valid(&token, kind));
+            match (prev_fits, next_fits) {
+                (false, true) => next_wins += 1,
+                (true, false) => prev_wins += 1,
+                _ => {}
+            }
+        }
+    }
+    if next_wins > prev_wins {
+        Some(true)
+    } else if prev_wins > next_wins {
+        Some(false)
     } else {
         None
     }
 }
 
 fn token_valid(token: &str, kind: TokenKind) -> bool {
+    if banned_value(token) {
+        return false;
+    }
     match kind {
         TokenKind::Terminal => {
             (4..=32).contains(&token.len())
+                && token.bytes().any(|b| b.is_ascii_digit())
+                && !looks_like_date(token)
                 && token
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
         }
-        TokenKind::Uti => uti_complete(token),
         TokenKind::Rrn => {
-            (6..=16).contains(&token.len()) && token.bytes().all(|b| b.is_ascii_alphanumeric())
+            (6..=16).contains(&token.len())
+                && token.bytes().any(|b| b.is_ascii_digit())
+                && token.bytes().all(|b| b.is_ascii_alphanumeric())
         }
         TokenKind::Auth => {
-            (4..=12).contains(&token.len()) && token.bytes().all(|b| b.is_ascii_alphanumeric())
+            (4..=12).contains(&token.len())
+                && token.bytes().any(|b| b.is_ascii_digit())
+                && token.bytes().all(|b| b.is_ascii_alphanumeric())
         }
         TokenKind::Tsn => {
             (1..=12).contains(&token.len()) && token.bytes().all(|b| b.is_ascii_alphanumeric())
@@ -233,35 +354,166 @@ fn token_valid(token: &str, kind: TokenKind) -> bool {
     }
 }
 
-fn find_label_value(text: &str, labels: &[&str]) -> Option<String> {
-    let raw_lines: Vec<String> = text.lines().map(|line| line.trim().to_string()).collect();
-    let lines = pair_label_columns(&raw_lines).unwrap_or(raw_lines);
+fn looks_like_date(token: &str) -> bool {
+    let parts: Vec<&str> = token.split(['-', '/']).collect();
+    parts.len() == 3
+        && parts
+            .iter()
+            .all(|part| part.bytes().all(|b| b.is_ascii_digit()))
+}
 
+fn banned_value(token: &str) -> bool {
+    matches!(
+        token.to_ascii_uppercase().as_str(),
+        "SUPERVISORID" | "SUPERVISOR" | "OPERATOR" | "N/A" | "NA" | "APPROVED" | "DECLINED"
+    )
+}
+
+fn find_label_value(text: &str, labels: &[&str]) -> Option<String> {
+    label_candidates(text, labels).into_iter().next()
+}
+
+fn label_candidates(text: &str, labels: &[&str]) -> Vec<String> {
+    let lines: Vec<String> = text.lines().map(|line| line.trim().to_string()).collect();
+    let mut inline = Vec::new();
+    let mut next_values = Vec::new();
+    let mut prev_values = Vec::new();
+    let mut next_votes = 0;
+    let mut prev_votes = 0;
+    for (index, line) in lines.iter().enumerate() {
+        if !line_starts_with_label(line) {
+            continue;
+        }
+        let alone = labels_leave_line_empty(line);
+        if !alone {
+            continue;
+        }
+        if lines
+            .get(index + 1)
+            .is_some_and(|next| !next.is_empty() && !line_starts_with_label(next))
+        {
+            next_votes += 1;
+        }
+        if index > 0 && !lines[index - 1].is_empty() && !line_starts_with_label(&lines[index - 1]) {
+            prev_votes += 1;
+        }
+    }
     for label in labels {
         for (index, line) in lines.iter().enumerate() {
             let Some(after) = strip_label_prefix(line, label) else {
                 continue;
             };
-            let value = after.trim_start_matches([' ', ':', '#', '-', '=']).trim();
-            if !value.is_empty() {
-                return Some(with_continuations(&lines, index, value));
-            }
-            // Value-before-label: the previous line belongs to this label when
-            // the following line is the next field's value.
-            if index > 0 {
-                let prev = &lines[index - 1];
-                if !prev.is_empty() && !line_starts_with_label(prev) {
-                    return Some(prev.clone());
-                }
+            let value = after.trim_start_matches([' ', ':', '#', '=', '-']).trim();
+            if !value.is_empty() && !banned_value(value) {
+                inline.push(with_continuations(&lines, index, value));
+                continue;
             }
             if let Some(next) = lines.get(index + 1) {
-                if !next.is_empty() && !line_starts_with_label(next) {
-                    return Some(with_continuations(&lines, index + 1, next));
+                if !next.is_empty() && !line_starts_with_label(next) && !banned_value(next) {
+                    next_values.push(with_continuations(&lines, index + 1, next));
+                }
+            }
+            if index > 0 {
+                let prev = &lines[index - 1];
+                if !prev.is_empty() && !line_starts_with_label(prev) && !banned_value(prev) {
+                    prev_values.push(prev.clone());
                 }
             }
         }
     }
-    None
+    if !inline.is_empty() {
+        inline
+    } else if next_votes > prev_votes {
+        next_values
+    } else if prev_votes > next_votes {
+        prev_values
+    } else {
+        // Both neighbours are plausible. Keep only values that appear on one side.
+        next_values
+            .into_iter()
+            .filter(|value| prev_values.iter().any(|prev| prev == value))
+            .collect()
+    }
+}
+
+fn labels_leave_line_empty(line: &str) -> bool {
+    const LABELS: &[&str] = &[
+        "TERMINAL ID",
+        "TERMINAL",
+        "UTI",
+        "RRN",
+        "AUTH CODE",
+        "RESPONSE CODE",
+        "TOTAL",
+    ];
+    for label in LABELS {
+        if let Some(after) = strip_label_prefix(line, label) {
+            return after
+                .trim_start_matches([' ', ':', '#', '=', '-'])
+                .trim()
+                .is_empty();
+        }
+    }
+    false
+}
+
+fn uuid_shaped(token: &str) -> bool {
+    let bytes = token.as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+    for (index, byte) in bytes.iter().enumerate() {
+        let hyphen = matches!(index, 8 | 13 | 18 | 23);
+        if hyphen {
+            if *byte != b'-' {
+                return false;
+            }
+        } else if !byte.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    true
+}
+
+fn uuid_in(raw: &str) -> Option<String> {
+    let joined = raw.replace([' ', '\n'], "");
+    let token = first_token(&joined)?;
+    if uuid_shaped(&token) {
+        Some(token)
+    } else {
+        None
+    }
+}
+
+fn uuids_in_text(text: &str) -> Vec<String> {
+    let mut joined = String::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if joined.ends_with('-') {
+            joined.push_str(trimmed);
+        } else {
+            if !joined.is_empty() {
+                joined.push('\n');
+            }
+            joined.push_str(trimmed);
+        }
+    }
+    let mut found = Vec::new();
+    let bytes = joined.as_bytes();
+    let mut index = 0;
+    while index + 36 <= bytes.len() {
+        if let Ok(slice) = std::str::from_utf8(&bytes[index..index + 36]) {
+            if uuid_shaped(slice) {
+                let before_ok = index == 0 || !bytes[index - 1].is_ascii_hexdigit();
+                let after_ok = index + 36 == bytes.len() || !bytes[index + 36].is_ascii_hexdigit();
+                if before_ok && after_ok && !found.iter().any(|seen| seen == slice) {
+                    found.push(slice.to_string());
+                }
+            }
+        }
+        index += 1;
+    }
+    found
 }
 
 fn with_continuations(lines: &[String], index: usize, first: &str) -> String {
@@ -298,6 +550,14 @@ fn line_starts_with_label(line: &str) -> bool {
         "TERMINAL ID",
         "TERMINAL",
         "MERCHANT",
+        "SUPERVISORID",
+        "SUPERVISOR ID",
+        "OPERATOR ID",
+        "OPERATOR",
+        "VERSION",
+        "PURCHASE",
+        "BATCH",
+        "AID",
         "UTI",
         "RRN",
         "TSN",
@@ -307,111 +567,6 @@ fn line_starts_with_label(line: &str) -> bool {
     LABELS
         .iter()
         .any(|label| upper.starts_with(label) && label_boundary_ok(line.trim(), 0, label.len()))
-}
-
-fn line_is_known_label(line: &str) -> bool {
-    const LABELS: &[&str] = &[
-        "UNIQUE TRANSACTION ID",
-        "RETRIEVAL REFERENCE NO",
-        "RESPONSE CODE",
-        "AUTH CODE",
-        "TERMINAL ID",
-        "TERMINAL",
-        "MERCHANT",
-        "UTI",
-        "RRN",
-        "TSN",
-        "TOTAL",
-        "DATE",
-        "TIME",
-    ];
-    let trimmed = line.trim().trim_end_matches(':').trim();
-    LABELS
-        .iter()
-        .any(|label| trimmed.eq_ignore_ascii_case(label))
-}
-
-/// When OCR lists a run of labels and then the values, pair them in order.
-fn pair_label_columns(lines: &[String]) -> Option<Vec<String>> {
-    let mut start = None;
-    for (index, line) in lines.iter().enumerate() {
-        if line_is_known_label(line) && strip_any_label_value(line).is_none() {
-            start = Some(index);
-            break;
-        }
-    }
-    let _ = start?;
-    let mut joined = lines.to_vec();
-    let mut index = 0;
-    while index < joined.len() {
-        while joined[index].ends_with('-') && index + 1 < joined.len() {
-            let next = joined[index + 1].clone();
-            if next.is_empty() || line_is_known_label(&next) {
-                break;
-            }
-            joined[index].push_str(next.trim());
-            joined.remove(index + 1);
-        }
-        index += 1;
-    }
-    let lines = joined.as_slice();
-    let start = lines
-        .iter()
-        .position(|line| line_is_known_label(line) && strip_any_label_value(line).is_none())?;
-    let mut labels = Vec::new();
-    let mut cursor = start;
-    while cursor < lines.len()
-        && line_is_known_label(&lines[cursor])
-        && strip_any_label_value(&lines[cursor]).is_none()
-    {
-        labels.push(lines[cursor].trim_end_matches(':').trim().to_string());
-        cursor += 1;
-    }
-    if labels.len() < 3 {
-        return None;
-    }
-    let values: Vec<String> = lines[cursor..]
-        .iter()
-        .filter(|line| !line.is_empty() && !line_is_known_label(line))
-        .cloned()
-        .collect();
-    if values.len() < labels.len() {
-        return None;
-    }
-    let mut rewritten = lines[..start].to_vec();
-    for (label, value) in labels.iter().zip(values.iter()) {
-        rewritten.push(format!("{label}: {value}"));
-    }
-    // Keep leftover value lines, including a wrapped UTI continuation.
-    rewritten.extend(values.iter().skip(labels.len()).cloned());
-    rewritten.extend(
-        lines[cursor..]
-            .iter()
-            .filter(|line| line_is_known_label(line))
-            .cloned(),
-    );
-    Some(rewritten)
-}
-
-fn strip_any_label_value(line: &str) -> Option<String> {
-    let trimmed = line.trim();
-    let upper = trimmed.to_ascii_uppercase();
-    for label in [
-        "TERMINAL",
-        "UTI",
-        "RRN",
-        "AUTH CODE",
-        "RESPONSE CODE",
-        "TOTAL",
-    ] {
-        if let Some(rest) = upper.strip_prefix(label) {
-            let value = rest.trim_start_matches([' ', ':', '#']).trim();
-            if !value.is_empty() {
-                return Some(value.to_string());
-            }
-        }
-    }
-    None
 }
 
 fn label_boundary_ok(text: &str, idx: usize, label_len: usize) -> bool {
@@ -432,30 +587,6 @@ fn first_token(raw: &str) -> Option<String> {
     } else {
         Some(token)
     }
-}
-
-fn join_uti(raw: &str) -> Option<String> {
-    let token = first_token(raw)?;
-    if token.ends_with('-') || truncated_uuid(&token) {
-        return None;
-    }
-    Some(token)
-}
-
-fn uti_complete(token: &str) -> bool {
-    if token.ends_with('-') || truncated_uuid(token) {
-        return false;
-    }
-    (4..=36).contains(&token.len())
-        && token
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-}
-
-fn truncated_uuid(token: &str) -> bool {
-    let hexish = token.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-');
-    let groups = token.split('-').count();
-    hexish && groups >= 3 && token.len() != 36
 }
 
 fn first_response_code(raw: &str) -> Option<String> {

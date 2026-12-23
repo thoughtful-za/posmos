@@ -256,8 +256,9 @@ private fun processFrame(
             val fragments = text.textBlocks.flatMap { block ->
                 block.lines.mapNotNull { line ->
                     val box = line.boundingBox ?: return@mapNotNull null
-                    val width = image.width.coerceAtLeast(1).toFloat()
-                    val height = image.height.coerceAtLeast(1).toFloat()
+                    val upright = uprightSize(image.width, image.height, image.imageInfo.rotationDegrees)
+                    val width = upright.first.coerceAtLeast(1).toFloat()
+                    val height = upright.second.coerceAtLeast(1).toFloat()
                     OcrFragment(
                         text = line.text,
                         left = box.left / width,
@@ -269,7 +270,7 @@ private fun processFrame(
             }
             val rebuilt = if (fragments.isEmpty()) text.text else rebuildRows(fragments)
             val redacted = redactOcrText(rebuilt)
-            val box = brightReceiptBox(image)
+            val box = brightReceiptBox(image, fragments)
             val state = runCatching {
                 engine.processFrame(
                     ScanFrameInput(
@@ -290,14 +291,16 @@ private fun processFrame(
 }
 
 /** Bright slip against a darker surround. Null when no compact region is found. */
-private fun brightReceiptBox(image: ImageProxy): FloatArray? {
-    val plane = image.planes.firstOrNull() ?: return null
+private fun brightReceiptBox(image: ImageProxy, fragments: List<OcrFragment>): FloatArray? {
+    val plane = image.planes.firstOrNull() ?: return textUnion(fragments)
     val buffer = plane.buffer
     val width = image.width
     val height = image.height
+    val rotation = image.imageInfo.rotationDegrees
+    val upright = uprightSize(width, height, rotation)
     val rowStride = plane.rowStride
-    var minX = width
-    var minY = height
+    var minX = upright.first
+    var minY = upright.second
     var maxX = 0
     var maxY = 0
     var hits = 0
@@ -307,22 +310,35 @@ private fun brightReceiptBox(image: ImageProxy): FloatArray? {
         while (x < width) {
             val value = buffer.get(y * rowStride + x).toInt() and 0xFF
             if (value > 170) {
-                if (x < minX) minX = x
-                if (y < minY) minY = y
-                if (x > maxX) maxX = x
-                if (y > maxY) maxY = y
+                val point = uprightPoint(x.toFloat(), y.toFloat(), width, height, rotation)
+                val ux = point.first.toInt()
+                val uy = point.second.toInt()
+                if (ux < minX) minX = ux
+                if (uy < minY) minY = uy
+                if (ux > maxX) maxX = ux
+                if (uy > maxY) maxY = uy
                 hits++
             }
             x += 8
         }
         y += 8
     }
-    if (hits < 30 || maxX <= minX || maxY <= minY) return null
+    if (hits < 30 || maxX <= minX || maxY <= minY) return textUnion(fragments)
     return floatArrayOf(
-        minX / width.toFloat(),
-        minY / height.toFloat(),
-        maxX / width.toFloat(),
-        maxY / height.toFloat(),
+        minX / upright.first.toFloat(),
+        minY / upright.second.toFloat(),
+        maxX / upright.first.toFloat(),
+        maxY / upright.second.toFloat(),
+    )
+}
+
+private fun textUnion(fragments: List<OcrFragment>): FloatArray? {
+    if (fragments.isEmpty()) return null
+    return floatArrayOf(
+        fragments.minOf { it.left },
+        fragments.minOf { it.top },
+        fragments.maxOf { it.right },
+        fragments.maxOf { it.bottom },
     )
 }
 

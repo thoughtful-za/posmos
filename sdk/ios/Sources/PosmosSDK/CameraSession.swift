@@ -9,7 +9,8 @@ protocol CameraSessionDelegate: AnyObject {
         didOutput ocrText: String,
         luminance: Float,
         sharpness: Float,
-        receiptBox: CGRect?
+        receiptQuad: ReceiptQuad?,
+        imageSize: CGSize
     )
     func cameraSessionDidFinishRecording(_ session: CameraSession, fileURL: URL?)
     func cameraSession(_ session: CameraSession, recordingChanged isRecording: Bool)
@@ -26,6 +27,8 @@ final class CameraSession: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
     private var device: AVCaptureDevice?
     private var lastOCR = Date.distantPast
     private var recordingURL: URL?
+    private var stopWhenStarted = false
+    private var smoothedQuad: ReceiptQuad?
 
     func configure() throws {
         captureSession.beginConfiguration()
@@ -99,8 +102,17 @@ final class CameraSession: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
 
     func stopRecording() {
         sessionQueue.async { [weak self] in
-            guard let self, self.movieOutput.isRecording else { return }
-            self.movieOutput.stopRecording()
+            guard let self else { return }
+            if self.movieOutput.isRecording {
+                self.movieOutput.stopRecording()
+            } else if self.recordingURL != nil {
+                // Start was requested but didStart has not arrived yet.
+                self.stopWhenStarted = true
+            } else {
+                DispatchQueue.main.async {
+                    self.delegate?.cameraSessionDidFinishRecording(self, fileURL: nil)
+                }
+            }
         }
     }
 
@@ -126,7 +138,20 @@ final class CameraSession: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
         else { return }
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("posmos-\(UUID().uuidString).mp4")
         recordingURL = url
+        stopWhenStarted = false
         movieOutput.startRecording(to: url, recordingDelegate: self)
+    }
+
+    func fileOutput(
+        _ output: AVCaptureFileOutput,
+        didStartRecordingTo fileURL: URL,
+        from connections: [AVCaptureConnection]
+    ) {
+        if stopWhenStarted {
+            stopWhenStarted = false
+            movieOutput.stopRecording()
+            return
+        }
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.delegate?.cameraSession(self, recordingChanged: true)
@@ -145,19 +170,24 @@ final class CameraSession: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
 
         let luminance = Self.meanLuminance(pixelBuffer)
         let sharpness = Self.sharpness(pixelBuffer)
-        let receiptBox = Self.detectReceiptBox(pixelBuffer)
         let request = VNRecognizeTextRequest { [weak self] request, _ in
             guard let self else { return }
             let observations = (request.results as? [VNRecognizedTextObservation]) ?? []
             let text = OcrRows.rebuild(observations)
             let redacted = redactOcrText(ocrText: text)
+            let imageSize = CGSize(
+                width: CVPixelBufferGetHeight(pixelBuffer),
+                height: CVPixelBufferGetWidth(pixelBuffer)
+            )
+            let quad = self.receiptQuad(pixelBuffer: pixelBuffer, observations: observations)
             DispatchQueue.main.async {
                 self.delegate?.cameraSession(
                     self,
                     didOutput: redacted,
                     luminance: luminance,
                     sharpness: sharpness,
-                    receiptBox: receiptBox
+                    receiptQuad: quad,
+                    imageSize: imageSize
                 )
             }
         }
@@ -174,6 +204,7 @@ final class CameraSession: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
         from connections: [AVCaptureConnection],
         error: Error?
     ) {
+        recordingURL = nil
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.delegate?.cameraSession(self, recordingChanged: false)
@@ -181,19 +212,58 @@ final class CameraSession: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
         }
     }
 
-    /// Vision rectangle detection. Nil means the caller should keep the centred guide.
-    private static func detectReceiptBox(_ pixelBuffer: CVPixelBuffer) -> CGRect? {
+    /// Prefer the rectangle that contains the receipt text. Fall back to the text union.
+    private func receiptQuad(
+        pixelBuffer: CVPixelBuffer,
+        observations: [VNRecognizedTextObservation]
+    ) -> ReceiptQuad? {
         let request = VNDetectRectanglesRequest()
-        request.maximumObservations = 1
-        request.minimumConfidence = 0.6
+        request.maximumObservations = 6
+        request.minimumConfidence = 0.5
         request.minimumAspectRatio = 0.2
-        request.quadratureTolerance = 25
+        request.quadratureTolerance = 30
         let handler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer, orientation: .right, options: [:])
         try? handler.perform([request])
-        guard let rect = (request.results)?.first else { return nil }
-        // Vision origin is bottom-left. HUD and the core use top-left.
-        let box = rect.boundingBox
-        return CGRect(x: box.minX, y: 1 - box.maxY, width: box.width, height: box.height)
+        let textBoxes = observations.map(\.boundingBox)
+        let chosen = (request.results ?? []).max { lhs, rhs in
+            containedText(lhs.boundingBox, textBoxes) < containedText(rhs.boundingBox, textBoxes)
+        }
+        let quad: ReceiptQuad?
+        if let chosen, containedText(chosen.boundingBox, textBoxes) > 0 {
+            quad = Self.quad(from: chosen)
+        } else if let union = Self.union(textBoxes) {
+            quad = ReceiptQuad.from(bounds: union)
+        } else {
+            quad = nil
+        }
+        guard let quad else {
+            smoothedQuad = nil
+            return nil
+        }
+        let smoothed = quad.smoothed(toward: smoothedQuad)
+        smoothedQuad = smoothed
+        return smoothed
+    }
+
+    private func containedText(_ rect: CGRect, _ boxes: [CGRect]) -> Int {
+        boxes.filter { rect.contains(CGPoint(x: $0.midX, y: $0.midY)) }.count
+    }
+
+    /// Vision corners are bottom-left. Convert to top-left for the HUD.
+    private static func quad(from rect: VNRectangleObservation) -> ReceiptQuad {
+        func flip(_ point: CGPoint) -> CGPoint { CGPoint(x: point.x, y: 1 - point.y) }
+        return ReceiptQuad(
+            topLeft: flip(rect.topLeft),
+            topRight: flip(rect.topRight),
+            bottomRight: flip(rect.bottomRight),
+            bottomLeft: flip(rect.bottomLeft)
+        )
+    }
+
+    private static func union(_ boxes: [CGRect]) -> CGRect? {
+        guard var union = boxes.first else { return nil }
+        for box in boxes.dropFirst() { union = union.union(box) }
+        return CGRect(x: union.minX, y: 1 - union.maxY, width: union.width, height: union.height)
     }
 
     private static func meanLuminance(_ buffer: CVPixelBuffer) -> Float {

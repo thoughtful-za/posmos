@@ -101,6 +101,8 @@ struct HudEngineInner {
     locks: FieldLocks,
     torch_on: bool,
     empty_frames: u8,
+    pending_amount: Option<i64>,
+    pending_amount_hits: u8,
 }
 
 #[uniffi::export]
@@ -121,6 +123,8 @@ impl HudEngine {
                 locks: FieldLocks::default(),
                 torch_on: false,
                 empty_frames: 0,
+                pending_amount: None,
+                pending_amount_hits: 0,
             }),
         })
     }
@@ -133,6 +137,8 @@ impl HudEngine {
         inner.locks = FieldLocks::default();
         inner.torch_on = false;
         inner.empty_frames = 0;
+        inner.pending_amount = None;
+        inner.pending_amount_hits = 0;
         Ok(())
     }
 
@@ -169,13 +175,16 @@ impl HudEngineInner {
             }
         } else {
             self.empty_frames = 0;
-            if receipt_identity_changed(&self.confirmed, &partial)
-                && receipt_identity_changed(&self.confirmed, &self.last)
-            {
+            if same_new_receipt(&self.confirmed, &self.last, &partial) {
                 self.clear_receipt();
             }
-            self.update_locks(&partial);
-            self.last = partial;
+            // Do not mix fields from a frame whose identity disagrees with the lock.
+            if identity_conflicts(&self.confirmed, &partial) {
+                self.last = partial;
+            } else {
+                self.update_locks(&partial);
+                self.last = partial;
+            }
         }
 
         let locked_count = self.locks.locked_count();
@@ -210,6 +219,8 @@ impl HudEngineInner {
         self.last = PartialReceipt::default();
         self.confirmed = PartialReceipt::default();
         self.locks = FieldLocks::default();
+        self.pending_amount = None;
+        self.pending_amount_hits = 0;
     }
 
     fn update_locks(&mut self, partial: &PartialReceipt) {
@@ -263,8 +274,20 @@ impl HudEngineInner {
                 }
             }
             (Some(_), None) => self.stable[6] = 1,
-            // A different amount must agree repeatedly before it replaces the lock.
-            (Some(_), Some(_)) => {}
+            (Some(now), Some(_)) => {
+                if self.pending_amount == Some(now) {
+                    self.pending_amount_hits = self.pending_amount_hits.saturating_add(1);
+                } else {
+                    self.pending_amount = Some(now);
+                    self.pending_amount_hits = 1;
+                }
+                if self.pending_amount_hits >= LOCK_STABLE_FRAMES {
+                    self.confirmed.total_amount_cents = Some(now);
+                    self.stable[6] = LOCK_STABLE_FRAMES;
+                    self.pending_amount = None;
+                    self.pending_amount_hits = 0;
+                }
+            }
             (None, _) => {}
         }
 
@@ -344,6 +367,31 @@ fn agree_text(
     }
 }
 
+fn identity_conflicts(confirmed: &PartialReceipt, current: &PartialReceipt) -> bool {
+    receipt_identity_changed(confirmed, current)
+}
+
+fn same_new_receipt(
+    confirmed: &PartialReceipt,
+    previous: &PartialReceipt,
+    current: &PartialReceipt,
+) -> bool {
+    receipt_identity_changed(confirmed, previous)
+        && receipt_identity_changed(confirmed, current)
+        && same_identity(previous, current)
+}
+
+fn same_identity(left: &PartialReceipt, right: &PartialReceipt) -> bool {
+    fn same(a: &Option<String>, b: &Option<String>) -> bool {
+        matches!((a, b), (Some(left), Some(right)) if left == right)
+    }
+    same(&left.uti, &right.uti)
+        || same(&left.rrn, &right.rrn)
+        || (same(&left.terminal_id, &right.terminal_id)
+            && left.total_amount_cents.is_some()
+            && left.total_amount_cents == right.total_amount_cents)
+}
+
 fn receipt_identity_changed(confirmed: &PartialReceipt, current: &PartialReceipt) -> bool {
     fn differs(left: &Option<String>, right: &Option<String>) -> bool {
         matches!((left, right), (Some(a), Some(b)) if a != b)
@@ -368,6 +416,8 @@ impl Default for HudEngine {
                 locks: FieldLocks::default(),
                 torch_on: false,
                 empty_frames: 0,
+                pending_amount: None,
+                pending_amount_hits: 0,
             }),
         }
     }

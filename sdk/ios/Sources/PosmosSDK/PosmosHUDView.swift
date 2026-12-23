@@ -3,11 +3,12 @@ import SwiftUI
 struct PosmosHUDView: View {
     let state: ScanFrameState
     let recording: Bool
-    var receiptBox: CGRect? = nil
+    var receiptQuad: ReceiptQuad? = nil
+    var imageSize: CGSize = CGSize(width: 1080, height: 1920)
 
     var body: some View {
         ZStack {
-            ReceiptCorners(box: receiptBox)
+            ReceiptCorners(quad: receiptQuad, imageSize: imageSize)
             VStack(spacing: 18) {
                 if !state.prompt.isEmpty {
                     Text(state.prompt)
@@ -91,23 +92,24 @@ struct PosmosHUDView: View {
 
 /// Blue corners follow the detected receipt. A missing box keeps the centred guide.
 struct ReceiptCorners: View {
-    let box: CGRect?
+    let quad: ReceiptQuad?
+    let imageSize: CGSize
 
     var body: some View {
         GeometryReader { proxy in
-            let rect = mappedRect(in: proxy.size)
+            let corners = mappedCorners(in: proxy.size)
             Path { path in
                 let length: CGFloat = 28
-                let corners = [
-                    (CGPoint(x: rect.minX, y: rect.minY), CGPoint(x: 1, y: 0), CGPoint(x: 0, y: 1)),
-                    (CGPoint(x: rect.maxX, y: rect.minY), CGPoint(x: -1, y: 0), CGPoint(x: 0, y: 1)),
-                    (CGPoint(x: rect.minX, y: rect.maxY), CGPoint(x: 1, y: 0), CGPoint(x: 0, y: -1)),
-                    (CGPoint(x: rect.maxX, y: rect.maxY), CGPoint(x: -1, y: 0), CGPoint(x: 0, y: -1)),
+                let pairs = [
+                    (corners.topLeft, corners.topRight, corners.bottomLeft),
+                    (corners.topRight, corners.topLeft, corners.bottomRight),
+                    (corners.bottomRight, corners.bottomLeft, corners.topRight),
+                    (corners.bottomLeft, corners.bottomRight, corners.topLeft),
                 ]
-                for (origin, horizontal, vertical) in corners {
-                    path.move(to: CGPoint(x: origin.x + horizontal.x * length, y: origin.y + horizontal.y * length))
+                for (origin, alongA, alongB) in pairs {
+                    path.move(to: point(from: origin, toward: alongA, length: length))
                     path.addLine(to: origin)
-                    path.addLine(to: CGPoint(x: origin.x + vertical.x * length, y: origin.y + vertical.y * length))
+                    path.addLine(to: point(from: origin, toward: alongB, length: length))
                 }
             }
             .stroke(PosmosTheme.sky, lineWidth: 4)
@@ -115,14 +117,19 @@ struct ReceiptCorners: View {
         .allowsHitTesting(false)
     }
 
-    private func mappedRect(in size: CGSize) -> CGRect {
-        let normalized = box ?? CGRect(x: 0.22, y: 0.18, width: 0.56, height: 0.68)
-        return CGRect(
-            x: normalized.minX * size.width,
-            y: normalized.minY * size.height,
-            width: normalized.width * size.width,
-            height: normalized.height * size.height
-        )
+    private func mappedCorners(in size: CGSize) -> (topLeft: CGPoint, topRight: CGPoint, bottomRight: CGPoint, bottomLeft: CGPoint) {
+        let source = quad ?? ReceiptQuad.from(bounds: CGRect(x: 0.22, y: 0.18, width: 0.56, height: 0.68))
+        func map(_ point: CGPoint) -> CGPoint {
+            PreviewMap.aspectFillPoint(normalized: point, imageSize: imageSize, viewSize: size)
+        }
+        return (map(source.topLeft), map(source.topRight), map(source.bottomRight), map(source.bottomLeft))
+    }
+
+    private func point(from origin: CGPoint, toward target: CGPoint, length: CGFloat) -> CGPoint {
+        let dx = target.x - origin.x
+        let dy = target.y - origin.y
+        let distance = max(hypot(dx, dy), 1)
+        return CGPoint(x: origin.x + dx / distance * length, y: origin.y + dy / distance * length)
     }
 }
 

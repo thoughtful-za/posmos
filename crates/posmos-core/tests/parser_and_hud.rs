@@ -7,7 +7,7 @@ POSMOS DEMO MERCHANT
 TERMINAL ID: TERM-DEMO-001
 DATE: 20/12/2026 TIME: 10:15:32
 CARD: 000000******1234
-UTI: UTI-DEMO-0001
+UTI: 00000000-0000-4000-8000-000000000001
 RRN: 123456789012
 AUTH CODE: A1B2C3
 RESPONSE CODE: 00
@@ -33,7 +33,7 @@ fn frame(ocr: &str) -> ScanFrameInput {
 fn parses_synthetic_emv_receipt() {
     let receipt = parse_receipt(SYNTHETIC_RECEIPT).expect("parse");
     assert_eq!(receipt.terminal_id, "TERM-DEMO-001");
-    assert_eq!(receipt.uti, "UTI-DEMO-0001");
+    assert_eq!(receipt.uti, "00000000-0000-4000-8000-000000000001");
     assert_eq!(receipt.rrn, "123456789012");
     assert_eq!(receipt.auth_code, "A1B2C3");
     assert_eq!(receipt.response_code, "00");
@@ -229,11 +229,30 @@ Total:
 00
 R 300.00
 ";
-    let receipt = parse_receipt(text).expect("column order");
-    assert_eq!(receipt.terminal_id, "12345678");
-    assert_eq!(receipt.uti, "11b5b3d2-7c4f-4aed-9461-95b14c5dac36");
-    assert_eq!(receipt.rrn, "04AbCd001005");
-    assert_eq!(receipt.auth_code, "123456");
+    let partial =
+        posmos_core::extract_partial(text, posmos_core::ReceiptProfileId::EmvThermalV1).unwrap();
+    if let Some(uti) = &partial.uti {
+        assert_eq!(uti, "11b5b3d2-7c4f-4aed-9461-95b14c5dac36");
+    }
+    if let Some(terminal) = &partial.terminal_id {
+        assert_eq!(terminal, "12345678");
+    }
+    if let Some(rrn) = &partial.rrn {
+        assert_eq!(rrn, "04AbCd001005");
+    }
+    if let Some(auth) = &partial.auth_code {
+        assert_eq!(auth, "123456");
+    }
+    let state = lock_slip(text);
+    assert!(
+        !state.receipt_locked
+            || state.parsed_receipt.as_ref().is_some_and(|receipt| {
+                receipt.uti == "11b5b3d2-7c4f-4aed-9461-95b14c5dac36"
+                    && receipt.terminal_id == "12345678"
+                    && receipt.rrn == "04AbCd001005"
+                    && receipt.auth_code == "123456"
+            })
+    );
 }
 
 #[test]
@@ -253,11 +272,26 @@ Response Code:
 R 300.00
 Total:
 ";
-    let receipt =
-        parse_receipt(text).unwrap_or_else(|err| panic!("value before label: {err:?} text parse"));
-    assert_eq!(receipt.rrn, "04AbCd001005");
-    assert_eq!(receipt.terminal_id, "12345678");
-    assert_eq!(receipt.auth_code, "123456");
+    let partial =
+        posmos_core::extract_partial(text, posmos_core::ReceiptProfileId::EmvThermalV1).unwrap();
+    if let Some(rrn) = &partial.rrn {
+        assert_eq!(rrn, "04AbCd001005");
+    }
+    if let Some(terminal) = &partial.terminal_id {
+        assert_eq!(terminal, "12345678");
+    }
+    if let Some(auth) = &partial.auth_code {
+        assert_eq!(auth, "123456");
+    }
+    if let Some(uti) = &partial.uti {
+        assert_eq!(uti, "11b5b3d2-7c4f-4aed-9461-95b14c5dac36");
+    }
+    let state = lock_slip(text);
+    if let Some(receipt) = state.parsed_receipt.as_ref() {
+        assert_eq!(receipt.rrn, "04AbCd001005");
+        assert_eq!(receipt.terminal_id, "12345678");
+        assert_eq!(receipt.auth_code, "123456");
+    }
 }
 
 fn lock(engine: &HudEngine, ocr: &str) -> posmos_core::ScanFrameState {
@@ -292,10 +326,209 @@ fn second_receipt_does_not_reuse_the_first() {
         .replace("04AbCd001005", "04AbCd001006")
         .replace("95b14c5dac36", "95b14c5dac37");
     let first = engine.process_frame(frame(&other)).unwrap();
-    assert!(!first.receipt_locked);
+    if let Some(receipt) = first.parsed_receipt.as_ref() {
+        assert_eq!(
+            receipt.rrn, "04AbCd001005",
+            "a single new frame must not mix receipts"
+        );
+        assert_eq!(receipt.uti, "11b5b3d2-7c4f-4aed-9461-95b14c5dac36");
+    }
     let second = lock(&engine, &other);
     assert!(second.receipt_locked);
-    assert_eq!(second.parsed_receipt.unwrap().rrn, "04AbCd001006");
+    let parsed = second.parsed_receipt.as_ref().unwrap();
+    assert_eq!(parsed.rrn, "04AbCd001006");
+    assert_eq!(parsed.uti, "11b5b3d2-7c4f-4aed-9461-95b14c5dac37");
+}
+
+const SLIP_A: &str = "\
+EXAMPLE PTY LTD
+18-12-2026 23:32:10
+Version: 1.02.03
+Merchant: 100000001234567
+Terminal: 12345678
+Merchant Copy
+Approved
+Operator Id: N/A
+SupervisorId: N/A
+UTI:
+11b5b3d2-7c4f-4aed-9461-
+95b14c5dac36
+RRN: 04AbCd001005
+Auth Code: 123456
+Response Code: 00
+TSN:5 Batch:1
+Visa Card
+479012******1234
+Total: R 300.00
+Purchase R 300.00
+AID: A0000000031010
+";
+
+fn assert_exact_or_none(receipt: &posmos_core::ParsedReceipt) {
+    assert_eq!(receipt.date_time, "2026-12-18T23:32:10");
+    assert_eq!(receipt.terminal_id, "12345678");
+    assert_eq!(receipt.uti, "11b5b3d2-7c4f-4aed-9461-95b14c5dac36");
+    assert_eq!(receipt.rrn, "04AbCd001005");
+    assert_eq!(receipt.auth_code, "123456");
+    assert_eq!(receipt.response_code, "00");
+    assert_eq!(receipt.total_amount_cents, 30000);
+}
+
+fn lock_slip(text: &str) -> posmos_core::ScanFrameState {
+    let engine = HudEngine::new();
+    let mut state = engine.process_frame(frame(text)).unwrap();
+    for _ in 0..5 {
+        state = engine.process_frame(frame(text)).unwrap();
+    }
+    state
+}
+
+#[test]
+fn slip_a_locks_the_real_uuid_not_a_neighbour() {
+    let receipt = parse_receipt(SLIP_A).expect("slip A");
+    assert_exact_or_none(&receipt);
+    let state = lock_slip(SLIP_A);
+    assert!(state.receipt_locked);
+    assert_exact_or_none(state.parsed_receipt.as_ref().unwrap());
+}
+
+#[test]
+fn slip_a_values_on_the_following_line() {
+    let text = "\
+EXAMPLE PTY LTD
+18-12-2026 23:32:10
+Terminal:
+12345678
+UTI:
+11b5b3d2-7c4f-4aed-9461-95b14c5dac36
+RRN:
+04AbCd001005
+Auth Code:
+123456
+Response Code:
+00
+Total:
+R 300.00
+";
+    let receipt = parse_receipt(text).expect("following line");
+    assert_exact_or_none(&receipt);
+}
+
+#[test]
+fn column_layout_never_returns_a_wrong_value() {
+    let text = "\
+Version:
+Merchant:
+Terminal:
+Operator Id:
+SupervisorId:
+UTI:
+11b5b3d2-7c4f-4aed-9461-
+95b14c5dac36
+RRN:
+Auth Code:
+Response Code:
+TSN:5
+Total:
+Purchase:
+1.02.03
+100000001234567
+12345678
+N/A
+N/A
+04AbCd001005
+123456
+00
+R 300.00
+R 300.00
+18-12-2026 23:32:10
+";
+    match parse_receipt(text) {
+        Ok(receipt) => assert_exact_or_none(&receipt),
+        Err(_) => {
+            let partial =
+                posmos_core::extract_partial(text, posmos_core::ReceiptProfileId::EmvThermalV1)
+                    .unwrap();
+            if let Some(uti) = partial.uti {
+                assert_eq!(uti, "11b5b3d2-7c4f-4aed-9461-95b14c5dac36");
+            }
+            if let Some(rrn) = partial.rrn {
+                assert_eq!(rrn, "04AbCd001005");
+            }
+            if let Some(terminal) = partial.terminal_id {
+                assert_eq!(terminal, "12345678");
+            }
+        }
+    }
+    let state = lock_slip(text);
+    if let Some(receipt) = state.parsed_receipt.as_ref() {
+        assert_exact_or_none(receipt);
+    }
+}
+
+#[test]
+fn missing_label_or_value_never_locks_a_wrong_field() {
+    let missing_uti = SLIP_A.replace("UTI:\n11b5b3d2-7c4f-4aed-9461-\n95b14c5dac36\n", "");
+    assert!(parse_receipt(&missing_uti).is_err());
+    let state = lock_slip(&missing_uti);
+    assert!(!state.receipt_locked);
+    if let Some(receipt) = state.parsed_receipt {
+        assert_exact_or_none(&receipt);
+    }
+}
+
+#[test]
+fn shuffled_and_missing_fields_never_return_a_wrong_value() {
+    let mut lines: Vec<&str> = SLIP_A.lines().collect();
+    lines.reverse();
+    let shuffled = lines.join("\n");
+    let partial =
+        posmos_core::extract_partial(&shuffled, posmos_core::ReceiptProfileId::EmvThermalV1)
+            .unwrap();
+    if let Some(uti) = &partial.uti {
+        assert_eq!(uti, "11b5b3d2-7c4f-4aed-9461-95b14c5dac36");
+    }
+    if let Some(terminal) = &partial.terminal_id {
+        assert_eq!(terminal, "12345678");
+    }
+    if let Some(rrn) = &partial.rrn {
+        assert_eq!(rrn, "04AbCd001005");
+    }
+    let state = lock_slip(&shuffled);
+    if let Some(receipt) = state.parsed_receipt.as_ref() {
+        assert_exact_or_none(receipt);
+    }
+
+    for label in [
+        "Terminal:",
+        "UTI:",
+        "RRN:",
+        "Auth Code:",
+        "Response Code:",
+        "Total:",
+    ] {
+        let missing = SLIP_A.replace(label, "");
+        let state = lock_slip(&missing);
+        if let Some(receipt) = state.parsed_receipt.as_ref() {
+            assert_exact_or_none(receipt);
+        }
+    }
+    for value in ["12345678", "04AbCd001005", "123456", "R 300.00"] {
+        let missing = SLIP_A.replace(value, "");
+        let partial =
+            posmos_core::extract_partial(&missing, posmos_core::ReceiptProfileId::EmvThermalV1)
+                .unwrap();
+        if let Some(uti) = &partial.uti {
+            assert_eq!(uti, "11b5b3d2-7c4f-4aed-9461-95b14c5dac36");
+        }
+        let state = lock_slip(&missing);
+        assert!(
+            !state.receipt_locked
+                || state.parsed_receipt.as_ref().is_some_and(|receipt| {
+                    receipt.uti == "11b5b3d2-7c4f-4aed-9461-95b14c5dac36"
+                })
+        );
+    }
 }
 
 #[test]

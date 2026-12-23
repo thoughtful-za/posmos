@@ -9,20 +9,70 @@ data class OcrFragment(
     val bottom: Float,
 ) {
     val midY: Float get() = (top + bottom) * 0.5f
+    val height: Float get() = (bottom - top).coerceAtLeast(0f)
 }
 
 /** ML Kit can emit a label and its value as separate lines. Rebuild rows left to right. */
 fun rebuildRows(fragments: List<OcrFragment>): String {
-    val sorted = fragments.sortedWith(compareBy<OcrFragment> { it.midY }.thenBy { it.left })
+    val ordered = fragments.sortedBy { it.midY }
     val rows = mutableListOf<MutableList<OcrFragment>>()
-    for (item in sorted) {
-        val last = rows.lastOrNull()
-        if (last != null && kotlin.math.abs(last.first().midY - item.midY) <= 0.02f) {
-            last.add(item)
-            last.sortBy { it.left }
+    for (item in ordered) {
+        val row = rows.firstOrNull { existing -> existing.any { sameRow(it, item) } }
+        if (row != null) {
+            row.add(item)
         } else {
             rows.add(mutableListOf(item))
         }
     }
-    return rows.joinToString("\n") { row -> row.joinToString(" ") { it.text } }
+    rows.sortBy { row -> row.map { it.midY }.average() }
+    return rows.joinToString("\n") { row ->
+        row.sortedBy { it.left }.joinToString(" ") { it.text }
+    }
+}
+
+fun sameRow(lhs: OcrFragment, rhs: OcrFragment): Boolean {
+    val overlap = minOf(lhs.bottom, rhs.bottom) - maxOf(lhs.top, rhs.top)
+    val shorter = minOf(lhs.height, rhs.height)
+    if (shorter > 0f && overlap >= shorter * 0.45f) return true
+    val skew = maxOf(lhs.height, rhs.height) * 0.35f
+    return kotlin.math.abs(lhs.midY - rhs.midY) <= skew
+}
+
+/** Size of the image after rotationDegrees is applied. */
+fun uprightSize(width: Int, height: Int, rotationDegrees: Int): Pair<Int, Int> {
+    return if (rotationDegrees == 90 || rotationDegrees == 270) height to width else width to height
+}
+
+/** Map a buffer pixel into the upright image ML Kit reports. */
+fun uprightPoint(x: Float, y: Float, width: Int, height: Int, rotationDegrees: Int): Pair<Float, Float> {
+    return when (rotationDegrees) {
+        90 -> y to (width - x)
+        180 -> (width - x) to (height - y)
+        270 -> (height - y) to x
+        else -> x to y
+    }
+}
+
+/** FILL_CENTER preview mapping, matching PreviewView's default scale type. */
+fun fillCenterRect(
+    left: Float,
+    top: Float,
+    right: Float,
+    bottom: Float,
+    imageWidth: Float,
+    imageHeight: Float,
+    viewWidth: Float,
+    viewHeight: Float,
+): FloatArray {
+    val scale = maxOf(viewWidth / imageWidth, viewHeight / imageHeight)
+    val drawnW = imageWidth * scale
+    val drawnH = imageHeight * scale
+    val originX = (viewWidth - drawnW) / 2f
+    val originY = (viewHeight - drawnH) / 2f
+    return floatArrayOf(
+        originX + left * drawnW,
+        originY + top * drawnH,
+        originX + right * drawnW,
+        originY + bottom * drawnH,
+    )
 }
