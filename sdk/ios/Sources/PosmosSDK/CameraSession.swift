@@ -32,6 +32,7 @@ final class CameraSession: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
     private var stopWhenStarted = false
     private var smoothedQuad: ReceiptQuad?
     private var ocrFrames = 0
+    private var torchApplied = false
 
     func configure() throws {
         captureSession.beginConfiguration()
@@ -84,6 +85,7 @@ final class CameraSession: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
         sessionQueue.async { [weak self] in
             guard let self else { return }
             self.applyTorch(enabled: false)
+            self.torchApplied = false
             if self.movieOutput.isRecording {
                 self.movieOutput.stopRecording()
             }
@@ -93,7 +95,9 @@ final class CameraSession: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
 
     func setTorch(enabled: Bool) {
         sessionQueue.async { [weak self] in
-            self?.applyTorch(enabled: enabled)
+            guard let self, self.torchApplied != enabled else { return }
+            self.applyTorch(enabled: enabled)
+            self.torchApplied = enabled
         }
     }
 

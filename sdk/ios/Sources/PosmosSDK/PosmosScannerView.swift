@@ -52,9 +52,11 @@ public struct PosmosScannerView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in
             ScreenWake.enterBackground()
+            model.enterBackground()
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
             ScreenWake.enterForeground()
+            model.enterForeground()
         }
         .sheet(isPresented: $model.showFaultCamera) {
             FaultPhotoPicker { image in
@@ -102,6 +104,7 @@ final class ScannerModel: NSObject, ObservableObject, CameraSessionDelegate {
         ),
         guidance: .closer,
         torchRecommended: false,
+        needsMoreLight: false,
         prompt: "Point at till receipt",
         receiptLocked: false,
         parsedReceipt: nil
@@ -134,7 +137,10 @@ final class ScannerModel: NSObject, ObservableObject, CameraSessionDelegate {
                 // start() begins recording only after the session is running.
                 self.camera.start()
             } catch {
-                DispatchQueue.main.async { self.completion = .failed }
+                DispatchQueue.main.async {
+                    self.camera.setTorch(enabled: false)
+                    self.completion = .failed
+                }
             }
         }
         Task {
@@ -153,8 +159,18 @@ final class ScannerModel: NSObject, ObservableObject, CameraSessionDelegate {
     }
 
     func stop() {
+        camera.setTorch(enabled: false)
         camera.stopRecording()
         camera.stop()
+    }
+
+    func enterBackground() {
+        camera.setTorch(enabled: false)
+    }
+
+    func enterForeground() {
+        guard completion == nil else { return }
+        camera.setTorch(enabled: hudState.torchRecommended)
     }
 
     func cameraSession(
@@ -168,7 +184,6 @@ final class ScannerModel: NSObject, ObservableObject, CameraSessionDelegate {
     ) {
         self.receiptQuad = receiptQuad
         self.imageSize = imageSize
-        camera.setTorch(enabled: hudState.torchRecommended)
         let box = receiptQuad?.bounds ?? .zero
         let input = ScanFrameInput(
             ocrText: ocrText,
@@ -182,15 +197,21 @@ final class ScannerModel: NSObject, ObservableObject, CameraSessionDelegate {
             capturedAtMs: UInt64(CACurrentMediaTime() * 1000),
             ocrLines: ocrLines
         )
-        guard let state = try? engine.processFrame(input: input) else { return }
+        guard let state = try? engine.processFrame(input: input) else {
+            camera.setTorch(enabled: false)
+            return
+        }
         hudState = state
+        if !state.receiptLocked {
+            camera.setTorch(enabled: state.torchRecommended)
+        }
         #if DEBUG
         if state.lockPercent == 100 {
             print("posmos timing lock_percent=100")
         }
         #endif
-        camera.setTorch(enabled: state.torchRecommended)
         if state.receiptLocked, let receipt = state.parsedReceipt, !submitting {
+            camera.setTorch(enabled: false)
             submitting = true
             pendingReceipt = receipt
             // REC is set only after recording really starts. Stop still submits once
@@ -252,9 +273,15 @@ final class ScannerModel: NSObject, ObservableObject, CameraSessionDelegate {
             if let ticket = response.videoUpload, let recordedVideo {
                 BackgroundUploader.shared.upload(fileURL: recordedVideo, ticket: ticket)
             }
-            await MainActor.run { completion = response.scanResult }
+            await MainActor.run {
+                camera.setTorch(enabled: false)
+                completion = response.scanResult
+            }
         } catch {
-            await MainActor.run { completion = .failed }
+            await MainActor.run {
+                camera.setTorch(enabled: false)
+                completion = .failed
+            }
         }
     }
 }

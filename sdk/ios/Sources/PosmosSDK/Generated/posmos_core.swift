@@ -1121,6 +1121,10 @@ public struct ScanFrameState: Equatable, Hashable {
     public var guidance: GuidanceArrow
     public var torchRecommended: Bool
     /**
+     * True when the picture stays too dark after the torch has been asked for.
+     */
+    public var needsMoreLight: Bool
+    /**
      * `"Point at till receipt"` until the first field locks; otherwise empty.
      */
     public var prompt: String
@@ -1131,12 +1135,16 @@ public struct ScanFrameState: Equatable, Hashable {
     // declare one manually.
     public init(lockPercent: UInt8, fieldLocks: FieldLocks, guidance: GuidanceArrow, torchRecommended: Bool, 
         /**
+         * True when the picture stays too dark after the torch has been asked for.
+         */needsMoreLight: Bool, 
+        /**
          * `"Point at till receipt"` until the first field locks; otherwise empty.
          */prompt: String, receiptLocked: Bool, parsedReceipt: ParsedReceipt?) {
         self.lockPercent = lockPercent
         self.fieldLocks = fieldLocks
         self.guidance = guidance
         self.torchRecommended = torchRecommended
+        self.needsMoreLight = needsMoreLight
         self.prompt = prompt
         self.receiptLocked = receiptLocked
         self.parsedReceipt = parsedReceipt
@@ -1162,6 +1170,7 @@ public struct FfiConverterTypeScanFrameState: FfiConverterRustBuffer {
                 fieldLocks: FfiConverterTypeFieldLocks.read(from: &buf), 
                 guidance: FfiConverterTypeGuidanceArrow.read(from: &buf), 
                 torchRecommended: FfiConverterBool.read(from: &buf), 
+                needsMoreLight: FfiConverterBool.read(from: &buf), 
                 prompt: FfiConverterString.read(from: &buf), 
                 receiptLocked: FfiConverterBool.read(from: &buf), 
                 parsedReceipt: FfiConverterOptionTypeParsedReceipt.read(from: &buf)
@@ -1173,6 +1182,7 @@ public struct FfiConverterTypeScanFrameState: FfiConverterRustBuffer {
         FfiConverterTypeFieldLocks.write(value.fieldLocks, into: &buf)
         FfiConverterTypeGuidanceArrow.write(value.guidance, into: &buf)
         FfiConverterBool.write(value.torchRecommended, into: &buf)
+        FfiConverterBool.write(value.needsMoreLight, into: &buf)
         FfiConverterString.write(value.prompt, into: &buf)
         FfiConverterBool.write(value.receiptLocked, into: &buf)
         FfiConverterOptionTypeParsedReceipt.write(value.parsedReceipt, into: &buf)

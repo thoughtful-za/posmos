@@ -52,9 +52,16 @@ fun PosmosHud(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
-            if (state.prompt.isNotEmpty()) {
+            val hint = if (state.needsMoreLight) "Move to a brighter place" else state.prompt
+            val view = androidx.compose.ui.platform.LocalView.current
+            androidx.compose.runtime.LaunchedEffect(state.needsMoreLight) {
+                if (state.needsMoreLight) {
+                    view.announceForAccessibility("Move to a brighter place")
+                }
+            }
+            if (hint.isNotEmpty()) {
                 Text(
-                    text = state.prompt,
+                    text = hint,
                     color = Color.White,
                     fontWeight = FontWeight.SemiBold,
                     modifier = Modifier

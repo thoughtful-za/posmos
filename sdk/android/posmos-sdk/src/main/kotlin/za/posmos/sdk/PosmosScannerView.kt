@@ -86,6 +86,7 @@ fun PosmosScannerView(
                 ),
                 guidance = uniffi.posmos_core.GuidanceArrow.CLOSER,
                 torchRecommended = false,
+                needsMoreLight = false,
                 prompt = "Point at till receipt",
                 receiptLocked = false,
                 parsedReceipt = null,
@@ -96,6 +97,13 @@ fun PosmosScannerView(
     var recording by remember { mutableStateOf(false) }
     var clientConfig by remember { mutableStateOf<PosmosClientConfig?>(null) }
     var camera by remember { mutableStateOf<Camera?>(null) }
+    var torchApplied by remember { mutableStateOf(false) }
+    fun setTorch(wanted: Boolean) {
+        val control = camera?.cameraControl ?: return
+        if (torchApplied == wanted) return
+        control.enableTorch(wanted)
+        torchApplied = wanted
+    }
     var videoFile by remember { mutableStateOf<File?>(null) }
     var activeRecording by remember { mutableStateOf<Recording?>(null) }
     var submitting by remember { mutableStateOf(false) }
@@ -123,9 +131,13 @@ fun PosmosScannerView(
             val host = activity ?: return@LifecycleEventObserver
             if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
                 wakeChanged = ScreenWake.rememberChange(wakeChanged, ScreenWake.begin(host))
+                if (completion == null) {
+                    setTorch(hud.torchRecommended)
+                }
             } else if (event == androidx.lifecycle.Lifecycle.Event.ON_PAUSE) {
                 ScreenWake.end(host, wakeChanged)
                 wakeChanged = false
+                setTorch(false)
             }
         }
         lifecycleOwnerForWake.lifecycle.addObserver(observer)
@@ -133,6 +145,7 @@ fun PosmosScannerView(
         onDispose {
             lifecycleOwnerForWake.lifecycle.removeObserver(observer)
             activity?.let { ScreenWake.end(it, wakeChanged) }
+            setTorch(false)
             activeRecording?.stop()
             engine.close()
             analysisExecutor.shutdown()
@@ -187,7 +200,11 @@ fun PosmosScannerView(
                                     receiptBox = smoothBox(receiptBox, box)
                                     uprightWidth = imageW
                                     uprightHeight = imageH
-                                    camera?.cameraControl?.enableTorch(state.torchRecommended)
+                                    if (state.receiptLocked) {
+                                        setTorch(false)
+                                    } else if (completion == null) {
+                                        setTorch(state.torchRecommended)
+                                    }
                                     if (state.receiptLocked && state.parsedReceipt != null && !submitting) {
                                         submitting = true
                                         activeRecording?.stop()
@@ -235,6 +252,7 @@ fun PosmosScannerView(
 
         val result = completion
         if (result != null) {
+            setTorch(false)
             PosmosCompletion(
                 result = result,
                 canReportFault = clientConfig?.faultReportEnabled == true,
