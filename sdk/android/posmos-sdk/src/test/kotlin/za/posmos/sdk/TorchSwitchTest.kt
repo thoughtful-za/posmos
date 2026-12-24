@@ -28,4 +28,39 @@ class TorchSwitchTest {
         assertFalse(TorchSwitch.isCurrent(request = 1, latest = 2))
         assertTrue(TorchSwitch.isCurrent(request = 2, latest = 2))
     }
+
+    @Test
+    fun offWhileOnIsPendingIsSentAndWinsIfOnCompletesFirst() {
+        val torch = TorchRequest()
+        val on = torch.begin(true)!!
+        val off = torch.begin(false)
+        assertTrue(off != null)
+        torch.complete(on, success = true, wanted = true, observedOn = true)
+        assertFalse(torch.applied)
+        torch.complete(off!!, success = true, wanted = false, observedOn = false)
+        assertFalse(torch.applied)
+        assertFalse(torch.inFlight)
+    }
+
+    @Test
+    fun offWhileOnIsPendingWinsIfOffCompletesFirst() {
+        val torch = TorchRequest()
+        val on = torch.begin(true)!!
+        val off = torch.begin(false)!!
+        torch.complete(off, success = true, wanted = false, observedOn = false)
+        torch.complete(on, success = true, wanted = true, observedOn = true)
+        assertFalse(torch.applied)
+        assertFalse(torch.requested!!)
+    }
+
+    @Test
+    fun finishWhileOnIsPendingTurnsTheTorchOff() {
+        val torch = TorchRequest()
+        val on = torch.begin(true)!!
+        val finish = torch.begin(false)
+        assertTrue(finish != null)
+        torch.complete(on, success = true, wanted = true, observedOn = true)
+        torch.complete(finish!!, success = true, wanted = false, observedOn = false)
+        assertFalse(torch.applied)
+    }
 }

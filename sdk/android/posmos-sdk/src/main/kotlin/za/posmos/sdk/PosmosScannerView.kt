@@ -97,44 +97,35 @@ fun PosmosScannerView(
     var recording by remember { mutableStateOf(false) }
     var clientConfig by remember { mutableStateOf<PosmosClientConfig?>(null) }
     var camera by remember { mutableStateOf<Camera?>(null) }
-    var torchApplied by remember { mutableStateOf(false) }
-    var torchRequest by remember { mutableStateOf(0) }
+    val torch = remember { TorchRequest() }
     var lastTorchAttempt by remember { mutableStateOf(0L) }
     var lastTorchWanted by remember { mutableStateOf<Boolean?>(null) }
     fun setTorch(wanted: Boolean) {
         val bound = camera
         if (bound == null) {
-            if (!wanted) {
-                torchRequest += 1
-                torchApplied = false
-            }
+            if (!wanted) torch.markUnboundOff()
             return
         }
         if (!bound.cameraInfo.hasFlashUnit()) return
-        if (torchApplied == wanted) return
         val now = android.os.SystemClock.elapsedRealtime()
         val elapsed = if (lastTorchAttempt == 0L) Long.MAX_VALUE else now - lastTorchAttempt
         if (TorchSwitch.shouldDelay(wanted, lastTorchWanted, elapsed)) return
+        val request = torch.begin(wanted) ?: return
         if (wanted) {
             lastTorchAttempt = now
             lastTorchWanted = true
         } else {
             lastTorchWanted = false
         }
-        torchRequest += 1
-        val request = torchRequest
         val future = bound.cameraControl.enableTorch(wanted)
         future.addListener(
             {
-                if (!TorchSwitch.isCurrent(request, torchRequest)) return@addListener
+                if (!TorchSwitch.isCurrent(request, torch.requestId)) return@addListener
                 val ok = runCatching { future.get() }.isSuccess
-                if (ok) {
-                    torchApplied = wanted
-                } else {
-                    val stillBound = camera
-                    val torchOn = stillBound?.cameraInfo?.torchState?.value == androidx.camera.core.TorchState.ON
-                    torchApplied = TorchSwitch.stateAfterFailure(stillBound != null, torchOn)
-                }
+                val stillBound = camera
+                val torchOn = stillBound?.cameraInfo?.torchState?.value == androidx.camera.core.TorchState.ON
+                val observed = if (ok) wanted else TorchSwitch.stateAfterFailure(stillBound != null, torchOn)
+                torch.complete(request, success = ok, wanted = wanted, observedOn = observed)
             },
             ContextCompat.getMainExecutor(context),
         )
