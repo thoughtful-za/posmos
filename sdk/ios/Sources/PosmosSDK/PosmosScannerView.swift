@@ -42,8 +42,20 @@ public struct PosmosScannerView: View {
                 )
             }
         }
-        .onAppear { model.start() }
-        .onDisappear { model.stop() }
+        .onAppear {
+            ScreenWake.begin()
+            model.start()
+        }
+        .onDisappear {
+            model.stop()
+            ScreenWake.end()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in
+            ScreenWake.enterBackground()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
+            ScreenWake.enterForeground()
+        }
         .sheet(isPresented: $model.showFaultCamera) {
             FaultPhotoPicker { image in
                 model.submitFault(photo: image)
@@ -151,7 +163,8 @@ final class ScannerModel: NSObject, ObservableObject, CameraSessionDelegate {
         luminance: Float,
         sharpness: Float,
         receiptQuad: ReceiptQuad?,
-        imageSize: CGSize
+        imageSize: CGSize,
+        ocrLines: [OcrLine]
     ) {
         self.receiptQuad = receiptQuad
         self.imageSize = imageSize
@@ -165,10 +178,17 @@ final class ScannerModel: NSObject, ObservableObject, CameraSessionDelegate {
             receiptRight: Float(box.maxX),
             receiptBottom: Float(box.maxY),
             curlScore: 0.1,
-            sharpness: sharpness
+            sharpness: sharpness,
+            capturedAtMs: UInt64(Date().timeIntervalSince1970 * 1000),
+            ocrLines: ocrLines
         )
         guard let state = try? engine.processFrame(input: input) else { return }
         hudState = state
+        #if DEBUG
+        if state.lockPercent == 100 {
+            print("posmos timing lock_percent=100")
+        }
+        #endif
         camera.setTorch(enabled: state.torchRecommended)
         if state.receiptLocked, let receipt = state.parsedReceipt, !submitting {
             submitting = true

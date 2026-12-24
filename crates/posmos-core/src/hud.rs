@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::Mutex;
 
 use crate::error::PosmosError;
@@ -7,13 +8,19 @@ use crate::profile::ReceiptProfileId;
 use crate::receipt::{ParsedReceipt, PartialReceipt};
 use crate::validate::validate_partial;
 
-const LOCK_STABLE_FRAMES: u8 = 3;
-const RECEIPT_GONE_FRAMES: u8 = 4;
+const LOCK_VOTES: u32 = 4;
+const LOCK_LEAD: u32 = 3;
+const LOCK_SPAN_MS: u64 = 600;
+const VOTE_GAP_MS: u64 = 150;
+const AUTO_FRAME_MS: u64 = 200;
+const FOREIGN_FRAMES: u8 = 3;
 const TORCH_ON_BELOW: f32 = 0.32;
 const TORCH_OFF_ABOVE: f32 = 0.44;
 const CURL_FLATTEN_ABOVE: f32 = 0.45;
 const MIN_RECEIPT_AREA: f32 = 0.22;
 const CENTER_TOLERANCE: f32 = 0.12;
+const EDGE_CUT: f32 = 0.03;
+const ARROW_HOLD_MS: u64 = 700;
 
 /// Directional HUD guidance for aligning a thermal slip.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -24,6 +31,7 @@ pub enum GuidanceArrow {
     Right,
     Flatten,
     Closer,
+    Back,
     HoldSteady,
     Locked,
 }
@@ -57,6 +65,16 @@ impl FieldLocks {
     }
 }
 
+/// One OCR line in upright normalised coordinates, origin at the top left.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct OcrLine {
+    pub text: String,
+    pub top: f32,
+    pub bottom: f32,
+    pub left: f32,
+    pub right: f32,
+}
+
 /// Geometry and photometrics for a single camera frame.
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct ScanFrameInput {
@@ -72,6 +90,10 @@ pub struct ScanFrameInput {
     pub curl_score: f32,
     /// Focus / sharpness estimate in `0.0..=1.0`.
     pub sharpness: f32,
+    /// Capture time in milliseconds. `0` lets the engine space frames itself.
+    pub captured_at_ms: u64,
+    /// OCR lines already read, used only to point at missing fields.
+    pub ocr_lines: Vec<OcrLine>,
 }
 
 /// Live HUD snapshot consumed by the iOS and Android SDKs.
@@ -93,16 +115,32 @@ pub struct HudEngine {
     inner: Mutex<HudEngineInner>,
 }
 
+#[derive(Clone, Default)]
+struct Candidate {
+    votes: u32,
+    first_ms: u64,
+    last_vote_ms: u64,
+}
+
+#[derive(Clone, Default)]
+struct FieldBook {
+    candidates: HashMap<String, Candidate>,
+    found: bool,
+    locked_value: Option<String>,
+}
+
 struct HudEngineInner {
     profile_id: ReceiptProfileId,
-    stable: [u8; 7],
-    last: PartialReceipt,
-    confirmed: PartialReceipt,
-    locks: FieldLocks,
+    fields: [FieldBook; 7],
+    sightings: Vec<[Option<String>; 7]>,
     torch_on: bool,
-    empty_frames: u8,
-    pending_amount: Option<i64>,
-    pending_amount_hits: u8,
+    shown_percent: u8,
+    clock_ms: u64,
+    foreign_streak: u8,
+    guidance: GuidanceArrow,
+    guidance_since_ms: u64,
+    pending_guidance: Option<GuidanceArrow>,
+    pending_since_ms: u64,
 }
 
 #[uniffi::export]
@@ -115,30 +153,16 @@ impl HudEngine {
     #[uniffi::constructor]
     pub fn with_profile(profile_id: ReceiptProfileId) -> std::sync::Arc<Self> {
         std::sync::Arc::new(Self {
-            inner: Mutex::new(HudEngineInner {
-                profile_id,
-                stable: [0; 7],
-                last: PartialReceipt::default(),
-                confirmed: PartialReceipt::default(),
-                locks: FieldLocks::default(),
-                torch_on: false,
-                empty_frames: 0,
-                pending_amount: None,
-                pending_amount_hits: 0,
-            }),
+            inner: Mutex::new(HudEngineInner::fresh(profile_id)),
         })
     }
 
     pub fn reset(&self) -> Result<(), PosmosError> {
         let mut inner = self.inner.lock().map_err(|_| PosmosError::Internal)?;
-        inner.stable = [0; 7];
-        inner.last = PartialReceipt::default();
-        inner.confirmed = PartialReceipt::default();
-        inner.locks = FieldLocks::default();
-        inner.torch_on = false;
-        inner.empty_frames = 0;
-        inner.pending_amount = None;
-        inner.pending_amount_hits = 0;
+        let profile = inner.profile_id;
+        let torch = inner.torch_on;
+        *inner = HudEngineInner::fresh(profile);
+        inner.torch_on = torch;
         Ok(())
     }
 
@@ -152,6 +176,22 @@ impl HudEngine {
 }
 
 impl HudEngineInner {
+    fn fresh(profile_id: ReceiptProfileId) -> Self {
+        Self {
+            profile_id,
+            fields: std::array::from_fn(|_| FieldBook::default()),
+            sightings: Vec::new(),
+            torch_on: false,
+            shown_percent: 0,
+            clock_ms: 0,
+            foreign_streak: 0,
+            guidance: GuidanceArrow::Closer,
+            guidance_since_ms: 0,
+            pending_guidance: None,
+            pending_since_ms: 0,
+        }
+    }
+
     fn process(&mut self, input: ScanFrameInput) -> Result<ScanFrameState, PosmosError> {
         let luminance = input.mean_luminance.clamp(0.0, 1.0);
         if self.torch_on {
@@ -162,50 +202,87 @@ impl HudEngineInner {
             self.torch_on = true;
         }
 
+        let now = if input.captured_at_ms == 0 {
+            self.clock_ms = self.clock_ms.saturating_add(AUTO_FRAME_MS);
+            self.clock_ms
+        } else {
+            self.clock_ms = input.captured_at_ms;
+            input.captured_at_ms
+        };
+
         let partial = if input.ocr_text.trim().is_empty() {
             PartialReceipt::default()
         } else {
             extract_partial(&input.ocr_text, self.profile_id).unwrap_or_default()
         };
+        let values = field_values(&partial);
 
-        if input.ocr_text.trim().is_empty() {
-            self.empty_frames = self.empty_frames.saturating_add(1);
-            if self.empty_frames >= RECEIPT_GONE_FRAMES {
-                self.clear_receipt();
-            }
-        } else {
-            self.empty_frames = 0;
-            if same_new_receipt(&self.confirmed, &self.last, &partial) {
-                self.clear_receipt();
-            }
-            // Do not mix fields from a frame whose identity disagrees with the lock.
-            if identity_conflicts(&self.confirmed, &partial) {
-                self.last = partial;
+        if values.iter().any(Option::is_some) {
+            if self.is_foreign(&values) {
+                self.foreign_streak = self.foreign_streak.saturating_add(1);
+                if self.foreign_streak >= FOREIGN_FRAMES {
+                    let profile = self.profile_id;
+                    let torch = self.torch_on;
+                    let clock = self.clock_ms;
+                    *self = Self::fresh(profile);
+                    self.torch_on = torch;
+                    self.clock_ms = clock;
+                    self.record(&values, now);
+                }
             } else {
-                self.update_locks(&partial);
-                self.last = partial;
+                if self.matches_current(&values) {
+                    self.foreign_streak = 0;
+                }
+                self.record(&values, now);
             }
         }
 
-        let locked_count = self.locks.locked_count();
-        let lock_percent = ((locked_count as u16) * 100 / 7) as u8;
-        let prompt = if locked_count == 0 {
-            "Point at till receipt".to_string()
-        } else {
-            String::new()
-        };
-
-        let parsed = if locked_count == 7 {
-            validate_partial(&self.confirmed).ok()
+        self.refresh_locks();
+        let found = self.found_locks();
+        let found_count = found.locked_count();
+        let disputed = self.any_disputed();
+        let chained = self.values_are_chained();
+        let confirmed = self.confirmed_receipt();
+        let parsed = if found_count == 7 && !disputed && chained && self.foreign_streak == 0 {
+            validate_partial(&confirmed).ok()
         } else {
             None
         };
         let receipt_locked = parsed.is_some();
-        let guidance = self.guidance(&input, receipt_locked, locked_count);
+        let raw_percent = if receipt_locked {
+            100
+        } else {
+            ((found_count.min(6) as u16) * 100 / 7) as u8
+        };
+        if raw_percent > self.shown_percent {
+            self.shown_percent = raw_percent;
+        }
+        // Hold the last step until submit is ready, unless 100 was already shown.
+        // A later dispute keeps the percentage and withholds submit.
+        let lock_percent = if receipt_locked || self.shown_percent == 100 {
+            if receipt_locked {
+                self.shown_percent = 100;
+            }
+            self.shown_percent.max(if receipt_locked {
+                100
+            } else {
+                self.shown_percent
+            })
+        } else {
+            self.shown_percent.min(85)
+        };
+
+        let prompt = if found_count == 0 {
+            "Point at till receipt".to_string()
+        } else {
+            String::new()
+        };
+        let wanted = self.choose_guidance(&input, receipt_locked, &found);
+        let guidance = self.stabilize_guidance(wanted, now);
 
         Ok(ScanFrameState {
-            lock_percent: if receipt_locked { 100 } else { lock_percent },
-            field_locks: self.locks,
+            lock_percent,
+            field_locks: found,
             guidance,
             torch_recommended: self.torch_on,
             prompt,
@@ -214,117 +291,189 @@ impl HudEngineInner {
         })
     }
 
-    fn clear_receipt(&mut self) {
-        self.stable = [0; 7];
-        self.last = PartialReceipt::default();
-        self.confirmed = PartialReceipt::default();
-        self.locks = FieldLocks::default();
-        self.pending_amount = None;
-        self.pending_amount_hits = 0;
-    }
-
-    fn update_locks(&mut self, partial: &PartialReceipt) {
-        agree_text(
-            &mut self.stable[0],
-            &mut self.confirmed.date_time,
-            partial.date_time.as_deref(),
-            self.last.date_time.as_deref(),
-        );
-        agree_text(
-            &mut self.stable[1],
-            &mut self.confirmed.terminal_id,
-            partial.terminal_id.as_deref(),
-            self.last.terminal_id.as_deref(),
-        );
-        agree_text(
-            &mut self.stable[2],
-            &mut self.confirmed.uti,
-            partial.uti.as_deref(),
-            self.last.uti.as_deref(),
-        );
-        agree_text(
-            &mut self.stable[3],
-            &mut self.confirmed.rrn,
-            partial.rrn.as_deref(),
-            self.last.rrn.as_deref(),
-        );
-        agree_text(
-            &mut self.stable[4],
-            &mut self.confirmed.auth_code,
-            partial.auth_code.as_deref(),
-            self.last.auth_code.as_deref(),
-        );
-        agree_text(
-            &mut self.stable[5],
-            &mut self.confirmed.response_code,
-            partial.response_code.as_deref(),
-            self.last.response_code.as_deref(),
-        );
-        match (
-            partial.total_amount_cents,
-            self.confirmed.total_amount_cents,
-        ) {
-            (Some(now), Some(prev)) if now == prev => {
-                self.stable[6] = self.stable[6].saturating_add(1).max(LOCK_STABLE_FRAMES);
-            }
-            (Some(now), None) if self.last.total_amount_cents == Some(now) => {
-                self.stable[6] = self.stable[6].saturating_add(1);
-                if self.stable[6] >= LOCK_STABLE_FRAMES {
-                    self.confirmed.total_amount_cents = Some(now);
+    fn record(&mut self, values: &[Option<String>; 7], now: u64) {
+        self.sightings.push(values.clone());
+        for (index, value) in values.iter().enumerate() {
+            let Some(value) = value else { continue };
+            let book = &mut self.fields[index];
+            let entry = book.candidates.entry(value.clone()).or_default();
+            if entry.votes == 0 || now.saturating_sub(entry.last_vote_ms) >= VOTE_GAP_MS {
+                if entry.votes == 0 {
+                    entry.first_ms = now;
                 }
+                entry.votes = entry.votes.saturating_add(1);
+                entry.last_vote_ms = now;
             }
-            (Some(_), None) => self.stable[6] = 1,
-            (Some(now), Some(_)) => {
-                if self.pending_amount == Some(now) {
-                    self.pending_amount_hits = self.pending_amount_hits.saturating_add(1);
-                } else {
-                    self.pending_amount = Some(now);
-                    self.pending_amount_hits = 1;
-                }
-                if self.pending_amount_hits >= LOCK_STABLE_FRAMES {
-                    self.confirmed.total_amount_cents = Some(now);
-                    self.stable[6] = LOCK_STABLE_FRAMES;
-                    self.pending_amount = None;
-                    self.pending_amount_hits = 0;
-                }
-            }
-            (None, _) => {}
         }
-
-        self.locks = FieldLocks {
-            date_time: self.confirmed.date_time.is_some() && self.stable[0] >= LOCK_STABLE_FRAMES,
-            terminal_id: self.confirmed.terminal_id.is_some()
-                && self.stable[1] >= LOCK_STABLE_FRAMES,
-            uti: self.confirmed.uti.is_some() && self.stable[2] >= LOCK_STABLE_FRAMES,
-            rrn: self.confirmed.rrn.is_some() && self.stable[3] >= LOCK_STABLE_FRAMES,
-            auth_code: self.confirmed.auth_code.is_some() && self.stable[4] >= LOCK_STABLE_FRAMES,
-            response_code: self.confirmed.response_code.is_some()
-                && self.stable[5] >= LOCK_STABLE_FRAMES,
-            total_amount_cents: self.confirmed.total_amount_cents.is_some()
-                && self.stable[6] >= LOCK_STABLE_FRAMES,
-        };
     }
 
-    fn guidance(
+    fn refresh_locks(&mut self) {
+        for book in &mut self.fields {
+            if let Some((value, _)) = leader(book) {
+                if candidate_leads(book, &value) {
+                    book.found = true;
+                    book.locked_value = Some(value);
+                }
+            }
+        }
+    }
+
+    fn found_locks(&self) -> FieldLocks {
+        FieldLocks {
+            date_time: self.fields[0].found,
+            terminal_id: self.fields[1].found,
+            uti: self.fields[2].found,
+            rrn: self.fields[3].found,
+            auth_code: self.fields[4].found,
+            response_code: self.fields[5].found,
+            total_amount_cents: self.fields[6].found,
+        }
+    }
+
+    fn any_disputed(&self) -> bool {
+        self.fields.iter().any(|book| {
+            book.found
+                && book
+                    .locked_value
+                    .as_ref()
+                    .is_none_or(|value| !candidate_leads(book, value))
+        })
+    }
+
+    fn confirmed_receipt(&self) -> PartialReceipt {
+        PartialReceipt {
+            date_time: self.fields[0].locked_value.clone(),
+            terminal_id: self.fields[1].locked_value.clone(),
+            uti: self.fields[2].locked_value.clone(),
+            rrn: self.fields[3].locked_value.clone(),
+            auth_code: self.fields[4].locked_value.clone(),
+            response_code: self.fields[5].locked_value.clone(),
+            total_amount_cents: self.fields[6]
+                .locked_value
+                .as_ref()
+                .and_then(|value| value.parse().ok()),
+            masked_pan_last4: None,
+            tsn: None,
+        }
+    }
+
+    fn current_identity(&self) -> (Option<String>, Option<String>) {
+        (
+            leader(&self.fields[2]).map(|(value, _)| value),
+            leader(&self.fields[3]).map(|(value, _)| value),
+        )
+    }
+
+    fn matches_current(&self, values: &[Option<String>; 7]) -> bool {
+        let (uti, rrn) = self.current_identity();
+        matches_identity(values, uti.as_deref(), rrn.as_deref())
+    }
+
+    fn is_foreign(&self, values: &[Option<String>; 7]) -> bool {
+        let (uti, rrn) = self.current_identity();
+        if uti.is_none() && rrn.is_none() {
+            return false;
+        }
+        if self.matches_current(values) {
+            return false;
+        }
+        let uti_differs = differs(values[2].as_deref(), uti.as_deref());
+        let rrn_differs = differs(values[3].as_deref(), rrn.as_deref());
+        if !uti_differs && !rrn_differs {
+            return false;
+        }
+        // Both identity fields changing is already a different receipt. One
+        // changed identity field also needs another transaction field to differ,
+        // so a single misread cannot clear the scan.
+        if uti_differs && rrn_differs {
+            return true;
+        }
+        (0..7).any(|index| {
+            if index == 2 || index == 3 {
+                return false;
+            }
+            let current = self.fields[index]
+                .locked_value
+                .clone()
+                .or_else(|| leader(&self.fields[index]).map(|(value, _)| value));
+            differs(values[index].as_deref(), current.as_deref())
+        })
+    }
+
+    /// Link fields are UTI, RRN, auth code and date/time. Terminal, amount and
+    /// response code may repeat across receipts, so they cannot join two groups.
+    fn values_are_chained(&self) -> bool {
+        let locked: Vec<(usize, String)> = self
+            .fields
+            .iter()
+            .enumerate()
+            .filter_map(|(index, book)| book.locked_value.clone().map(|value| (index, value)))
+            .collect();
+        if locked.len() != 7 {
+            return false;
+        }
+        let mut parent: Vec<usize> = (0..7).collect();
+        let link = |index: usize| matches!(index, 0 | 2 | 3 | 4);
+
+        for sighting in &self.sightings {
+            let present: Vec<usize> = (0..7)
+                .filter(|index| {
+                    sighting[*index].as_ref()
+                        == locked.iter().find(|(i, _)| i == index).map(|(_, v)| v)
+                })
+                .collect();
+            let link_present: Vec<usize> = present
+                .iter()
+                .copied()
+                .filter(|index| link(*index))
+                .collect();
+            if let Some((&first, rest)) = link_present.split_first() {
+                for other in rest {
+                    union(&mut parent, first, *other);
+                }
+                for index in present {
+                    if !link(index) {
+                        union(&mut parent, first, index);
+                    }
+                }
+            }
+        }
+        let root = find(&mut parent, 0);
+        (1..7).all(|index| find(&mut parent, index) == root)
+    }
+
+    fn choose_guidance(
         &self,
         input: &ScanFrameInput,
         receipt_locked: bool,
-        locked_count: u8,
+        found: &FieldLocks,
     ) -> GuidanceArrow {
         if receipt_locked {
             return GuidanceArrow::Locked;
         }
-
         let width = (input.receipt_right - input.receipt_left).max(0.0);
         let height = (input.receipt_bottom - input.receipt_top).max(0.0);
         let area = width * height;
         let has_box = area > 0.01;
-
         if input.curl_score >= CURL_FLATTEN_ABOVE {
             return GuidanceArrow::Flatten;
         }
         if !has_box || area < MIN_RECEIPT_AREA {
             return GuidanceArrow::Closer;
+        }
+
+        let cut_top = input.receipt_top <= EDGE_CUT;
+        let cut_bottom = input.receipt_bottom >= 1.0 - EDGE_CUT;
+        let cut_left = input.receipt_left <= EDGE_CUT;
+        let cut_right = input.receipt_right >= 1.0 - EDGE_CUT;
+        if (cut_top && cut_bottom) || (cut_left && cut_right) {
+            return GuidanceArrow::Back;
+        }
+
+        if let Some(direction) =
+            missing_direction(input, found, cut_top, cut_bottom, cut_left, cut_right)
+        {
+            return direction;
         }
 
         let cx = (input.receipt_left + input.receipt_right) * 0.5;
@@ -341,84 +490,215 @@ impl HudEngineInner {
         if cy > 0.5 + CENTER_TOLERANCE {
             return GuidanceArrow::Down;
         }
-        if input.sharpness < 0.35 || locked_count < 7 {
-            return GuidanceArrow::HoldSteady;
-        }
         GuidanceArrow::HoldSteady
     }
-}
 
-fn agree_text(
-    stable: &mut u8,
-    confirmed: &mut Option<String>,
-    current: Option<&str>,
-    previous: Option<&str>,
-) {
-    match (current, previous) {
-        (Some(now), Some(prev)) if now == prev => {
-            *stable = stable.saturating_add(1);
-            if *stable >= LOCK_STABLE_FRAMES {
-                *confirmed = Some(now.to_string());
-            }
+    fn stabilize_guidance(&mut self, wanted: GuidanceArrow, now: u64) -> GuidanceArrow {
+        if wanted == GuidanceArrow::Locked {
+            self.guidance = wanted;
+            self.guidance_since_ms = now;
+            self.pending_guidance = None;
+            return self.guidance;
         }
-        (Some(_), _) => *stable = 1,
-        // A missed or unreadable frame keeps the confirmed value.
-        (None, _) => {}
+        if self.guidance_since_ms == 0 {
+            self.guidance = wanted;
+            self.guidance_since_ms = now;
+            return self.guidance;
+        }
+        if wanted == self.guidance {
+            self.pending_guidance = None;
+            return self.guidance;
+        }
+        if self.pending_guidance != Some(wanted) {
+            self.pending_guidance = Some(wanted);
+            self.pending_since_ms = now;
+        }
+        let held = now.saturating_sub(self.guidance_since_ms) >= ARROW_HOLD_MS;
+        let agreed = now.saturating_sub(self.pending_since_ms) >= 250;
+        if held && agreed {
+            self.guidance = wanted;
+            self.guidance_since_ms = now;
+            self.pending_guidance = None;
+        }
+        self.guidance
     }
 }
 
-fn identity_conflicts(confirmed: &PartialReceipt, current: &PartialReceipt) -> bool {
-    receipt_identity_changed(confirmed, current)
+fn field_values(partial: &PartialReceipt) -> [Option<String>; 7] {
+    [
+        partial.date_time.clone(),
+        partial.terminal_id.clone(),
+        partial.uti.clone(),
+        partial.rrn.clone(),
+        partial.auth_code.clone(),
+        partial.response_code.clone(),
+        partial.total_amount_cents.map(|value| value.to_string()),
+    ]
 }
 
-fn same_new_receipt(
-    confirmed: &PartialReceipt,
-    previous: &PartialReceipt,
-    current: &PartialReceipt,
-) -> bool {
-    receipt_identity_changed(confirmed, previous)
-        && receipt_identity_changed(confirmed, current)
-        && same_identity(previous, current)
+fn leader(book: &FieldBook) -> Option<(String, u32)> {
+    book.candidates
+        .iter()
+        .max_by_key(|(_, candidate)| candidate.votes)
+        .map(|(value, candidate)| (value.clone(), candidate.votes))
 }
 
-fn same_identity(left: &PartialReceipt, right: &PartialReceipt) -> bool {
-    fn same(a: &Option<String>, b: &Option<String>) -> bool {
-        matches!((a, b), (Some(left), Some(right)) if left == right)
+fn candidate_leads(book: &FieldBook, value: &str) -> bool {
+    let Some(best) = book.candidates.get(value) else {
+        return false;
+    };
+    let second = book
+        .candidates
+        .iter()
+        .filter(|(other, _)| other.as_str() != value)
+        .map(|(_, candidate)| candidate.votes)
+        .max()
+        .unwrap_or(0);
+    best.votes >= LOCK_VOTES
+        && best.last_vote_ms.saturating_sub(best.first_ms) >= LOCK_SPAN_MS
+        && best.votes >= second.saturating_add(LOCK_LEAD)
+        && best.votes >= second.saturating_mul(3)
+}
+
+fn differs(current: Option<&str>, known: Option<&str>) -> bool {
+    matches!((current, known), (Some(left), Some(right)) if left != right)
+}
+
+fn matches_identity(values: &[Option<String>; 7], uti: Option<&str>, rrn: Option<&str>) -> bool {
+    matches!((values[2].as_deref(), uti), (Some(left), Some(right)) if left == right)
+        || matches!((values[3].as_deref(), rrn), (Some(left), Some(right)) if left == right)
+}
+
+fn find(parent: &mut [usize], index: usize) -> usize {
+    if parent[index] != index {
+        parent[index] = find(parent, parent[index]);
     }
-    same(&left.uti, &right.uti)
-        || same(&left.rrn, &right.rrn)
-        || (same(&left.terminal_id, &right.terminal_id)
-            && left.total_amount_cents.is_some()
-            && left.total_amount_cents == right.total_amount_cents)
+    parent[index]
 }
 
-fn receipt_identity_changed(confirmed: &PartialReceipt, current: &PartialReceipt) -> bool {
-    fn differs(left: &Option<String>, right: &Option<String>) -> bool {
-        matches!((left, right), (Some(a), Some(b)) if a != b)
+fn union(parent: &mut [usize], left: usize, right: usize) {
+    let left = find(parent, left);
+    let right = find(parent, right);
+    if left != right {
+        parent[right] = left;
     }
-    differs(&confirmed.uti, &current.uti)
-        || differs(&confirmed.rrn, &current.rrn)
-        || differs(&confirmed.terminal_id, &current.terminal_id)
-        || matches!(
-            (confirmed.total_amount_cents, current.total_amount_cents),
-            (Some(a), Some(b)) if a != b
-        )
+}
+
+fn missing_direction(
+    input: &ScanFrameInput,
+    found: &FieldLocks,
+    cut_top: bool,
+    cut_bottom: bool,
+    cut_left: bool,
+    cut_right: bool,
+) -> Option<GuidanceArrow> {
+    let missing = missing_fields(found);
+    if missing.is_empty() {
+        return None;
+    }
+    let seen = seen_field_bands(input);
+    if missing
+        .iter()
+        .any(|field| seen.iter().any(|(seen_field, _)| seen_field == field))
+    {
+        return Some(GuidanceArrow::HoldSteady);
+    }
+    let seen_ranks: Vec<u8> = seen.iter().map(|(field, _)| field_rank(field)).collect();
+    let missing_below = seen_ranks
+        .iter()
+        .max()
+        .is_some_and(|seen_max| missing.iter().any(|field| field_rank(field) > *seen_max));
+    let missing_above = seen_ranks
+        .iter()
+        .min()
+        .is_some_and(|seen_min| missing.iter().any(|field| field_rank(field) < *seen_min));
+    if (cut_bottom && (missing_below || seen_ranks.is_empty())) || missing_below {
+        return Some(GuidanceArrow::Down);
+    }
+    if (cut_top && (missing_above || seen_ranks.is_empty())) || missing_above {
+        return Some(GuidanceArrow::Up);
+    }
+    if cut_left && !cut_right {
+        return Some(GuidanceArrow::Left);
+    }
+    if cut_right && !cut_left {
+        return Some(GuidanceArrow::Right);
+    }
+    None
+}
+
+fn missing_fields(found: &FieldLocks) -> Vec<&'static str> {
+    let mut missing = Vec::new();
+    if !found.date_time {
+        missing.push("date");
+    }
+    if !found.terminal_id {
+        missing.push("terminal");
+    }
+    if !found.uti {
+        missing.push("uti");
+    }
+    if !found.rrn {
+        missing.push("rrn");
+    }
+    if !found.auth_code {
+        missing.push("auth");
+    }
+    if !found.response_code {
+        missing.push("response");
+    }
+    if !found.total_amount_cents {
+        missing.push("amount");
+    }
+    missing
+}
+
+fn field_rank(field: &str) -> u8 {
+    match field {
+        "date" => 0,
+        "terminal" => 1,
+        "uti" => 2,
+        "rrn" => 3,
+        "auth" => 4,
+        "response" => 5,
+        _ => 6,
+    }
+}
+
+fn seen_field_bands(input: &ScanFrameInput) -> Vec<(&'static str, f32)> {
+    let mut seen = Vec::new();
+    for line in &input.ocr_lines {
+        let text = line.text.to_ascii_uppercase();
+        let mid = (line.top + line.bottom) * 0.5;
+        if text.contains("DATE") || text.contains("TIME") {
+            seen.push(("date", mid));
+        }
+        if text.contains("TERMINAL") || text.contains("TERM") {
+            seen.push(("terminal", mid));
+        }
+        if text.contains("UTI") {
+            seen.push(("uti", mid));
+        }
+        if text.contains("RRN") {
+            seen.push(("rrn", mid));
+        }
+        if text.contains("AUTH") {
+            seen.push(("auth", mid));
+        }
+        if text.contains("RESPONSE") {
+            seen.push(("response", mid));
+        }
+        if text.contains("TOTAL") || text.contains("PURCHASE") {
+            seen.push(("amount", mid));
+        }
+    }
+    seen
 }
 
 impl Default for HudEngine {
     fn default() -> Self {
         Self {
-            inner: Mutex::new(HudEngineInner {
-                profile_id: ReceiptProfileId::EmvThermalV1,
-                stable: [0; 7],
-                last: PartialReceipt::default(),
-                confirmed: PartialReceipt::default(),
-                locks: FieldLocks::default(),
-                torch_on: false,
-                empty_frames: 0,
-                pending_amount: None,
-                pending_amount_hits: 0,
-            }),
+            inner: Mutex::new(HudEngineInner::fresh(ReceiptProfileId::EmvThermalV1)),
         }
     }
 }

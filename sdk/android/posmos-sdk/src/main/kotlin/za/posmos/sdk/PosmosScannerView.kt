@@ -103,6 +103,9 @@ fun PosmosScannerView(
     var receiptBox by remember { mutableStateOf<FloatArray?>(null) }
     var uprightWidth by remember { mutableStateOf(720f) }
     var uprightHeight by remember { mutableStateOf(1280f) }
+    val activity = context as? android.app.Activity
+    var wakeChanged by remember { mutableStateOf(false) }
+    val lifecycleOwnerForWake = LocalLifecycleOwner.current
 
     val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
 
@@ -115,8 +118,21 @@ fun PosmosScannerView(
         clientConfig = withContext(Dispatchers.IO) { runCatching { client.fetchConfig() }.getOrNull() }
     }
 
-    DisposableEffect(Unit) {
+    DisposableEffect(lifecycleOwnerForWake) {
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            val host = activity ?: return@LifecycleEventObserver
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
+                wakeChanged = ScreenWake.begin(host)
+            } else if (event == androidx.lifecycle.Lifecycle.Event.ON_PAUSE) {
+                ScreenWake.end(host, wakeChanged)
+                wakeChanged = false
+            }
+        }
+        lifecycleOwnerForWake.lifecycle.addObserver(observer)
+        activity?.let { wakeChanged = ScreenWake.begin(it) }
         onDispose {
+            lifecycleOwnerForWake.lifecycle.removeObserver(observer)
+            activity?.let { ScreenWake.end(it, wakeChanged) }
             activeRecording?.stop()
             engine.close()
             analysisExecutor.shutdown()
@@ -152,11 +168,19 @@ fun PosmosScannerView(
                     // Video only: do not call withAudioEnabled().
                     val videoCapture = VideoCapture.withOutput(recorder)
 
+                    var lastOcrAt = 0L
                     analysis.setAnalyzer(analysisExecutor) { image ->
+                        val now = android.os.SystemClock.elapsedRealtime()
+                        if (now - lastOcrAt < 120L) {
+                            image.close()
+                            return@setAnalyzer
+                        }
+                        lastOcrAt = now
                         processFrame(
                             image = image,
                             engine = engine,
                             recognizer = recognizer,
+                            callbackExecutor = analysisExecutor,
                             onState = { state, box, imageW, imageH ->
                                 previewView.post {
                                     hud = state
@@ -254,6 +278,7 @@ private fun processFrame(
     image: ImageProxy,
     engine: HudEngine,
     recognizer: com.google.mlkit.vision.text.TextRecognizer,
+    callbackExecutor: java.util.concurrent.Executor,
     onState: (ScanFrameState, FloatArray?, Float, Float) -> Unit,
 ) {
     val media = image.image
@@ -261,10 +286,15 @@ private fun processFrame(
         image.close()
         return
     }
+    val sharpness = blurScore(image)
+    if (sharpness < 0.18f) {
+        image.close()
+        return
+    }
     val input = InputImage.fromMediaImage(media, image.imageInfo.rotationDegrees)
     val luminance = meanLuminance(image)
     recognizer.process(input)
-        .addOnSuccessListener { text ->
+        .addOnSuccessListener(callbackExecutor) { text ->
             val fragments = text.textBlocks.flatMap { block ->
                 block.lines.mapNotNull { line ->
                     val box = line.boundingBox ?: return@mapNotNull null
@@ -284,6 +314,16 @@ private fun processFrame(
             val redacted = redactOcrText(rebuilt)
             val upright = uprightSize(image.width, image.height, image.imageInfo.rotationDegrees)
             val box = chooseReceiptBox(brightReceiptBox(image), textUnion(fragments))
+            val sharpness = blurScore(image)
+            val lines = fragments.map { fragment ->
+                uniffi.posmos_core.OcrLine(
+                    text = fragment.text,
+                    top = fragment.top,
+                    bottom = fragment.bottom,
+                    left = fragment.left,
+                    right = fragment.right,
+                )
+            }
             val state = runCatching {
                 engine.processFrame(
                     ScanFrameInput(
@@ -294,7 +334,9 @@ private fun processFrame(
                         receiptRight = box?.get(2) ?: 0f,
                         receiptBottom = box?.get(3) ?: 0f,
                         curlScore = 0.1f,
-                        sharpness = 0.8f,
+                        sharpness = sharpness,
+                        capturedAtMs = android.os.SystemClock.elapsedRealtime().toULong(),
+                        ocrLines = lines,
                     ),
                 )
             }.getOrNull()
@@ -355,6 +397,39 @@ private fun textUnion(fragments: List<OcrFragment>): FloatArray? {
         fragments.maxOf { it.right },
         fragments.maxOf { it.bottom },
     )
+}
+
+private fun blurScore(image: ImageProxy): Float {
+    val plane = image.planes.firstOrNull() ?: return 0.5f
+    val buffer = plane.buffer
+    val width = image.width
+    val height = image.height
+    val stride = plane.rowStride
+    if (width < 5 || height < 5) return 0.5f
+    var sum = 0.0
+    var sumSq = 0.0
+    var count = 0
+    var y = 2
+    while (y < height - 2) {
+        var x = 2
+        while (x < width - 2) {
+            val center = buffer.get(y * stride + x).toInt() and 0xFF
+            val lap = (buffer.get((y - 1) * stride + x).toInt() and 0xFF) +
+                (buffer.get((y + 1) * stride + x).toInt() and 0xFF) +
+                (buffer.get(y * stride + x - 1).toInt() and 0xFF) +
+                (buffer.get(y * stride + x + 1).toInt() and 0xFF) -
+                4 * center
+            sum += lap
+            sumSq += lap.toDouble() * lap
+            count++
+            x += 4
+        }
+        y += 4
+    }
+    if (count == 0) return 0.5f
+    val mean = sum / count
+    val variance = (sumSq / count - mean * mean).coerceAtLeast(0.0)
+    return (variance / 180.0).coerceIn(0.0, 1.0).toFloat()
 }
 
 private fun meanLuminance(image: ImageProxy): Float {

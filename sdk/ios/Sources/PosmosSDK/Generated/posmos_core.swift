@@ -481,6 +481,22 @@ fileprivate struct FfiConverterUInt8: FfiConverterPrimitive {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterUInt64: FfiConverterPrimitive {
+    typealias FfiType = UInt64
+    typealias SwiftType = UInt64
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> UInt64 {
+        return try lift(readInt(&buf))
+    }
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        writeInt(&buf, lower(value))
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterInt64: FfiConverterPrimitive {
     typealias FfiType = Int64
     typealias SwiftType = Int64
@@ -810,6 +826,75 @@ public func FfiConverterTypeFieldLocks_lower(_ value: FieldLocks) -> RustBuffer 
 
 
 /**
+ * One OCR line in upright normalised coordinates, origin at the top left.
+ */
+public struct OcrLine: Equatable, Hashable {
+    public var text: String
+    public var top: Float
+    public var bottom: Float
+    public var left: Float
+    public var right: Float
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(text: String, top: Float, bottom: Float, left: Float, right: Float) {
+        self.text = text
+        self.top = top
+        self.bottom = bottom
+        self.left = left
+        self.right = right
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension OcrLine: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeOcrLine: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> OcrLine {
+        return
+            try OcrLine(
+                text: FfiConverterString.read(from: &buf), 
+                top: FfiConverterFloat.read(from: &buf), 
+                bottom: FfiConverterFloat.read(from: &buf), 
+                left: FfiConverterFloat.read(from: &buf), 
+                right: FfiConverterFloat.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: OcrLine, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.text, into: &buf)
+        FfiConverterFloat.write(value.top, into: &buf)
+        FfiConverterFloat.write(value.bottom, into: &buf)
+        FfiConverterFloat.write(value.left, into: &buf)
+        FfiConverterFloat.write(value.right, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOcrLine_lift(_ buf: RustBuffer) throws -> OcrLine {
+    return try FfiConverterTypeOcrLine.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOcrLine_lower(_ value: OcrLine) -> RustBuffer {
+    return FfiConverterTypeOcrLine.lower(value)
+}
+
+
+/**
  * Parsed and validated receipt fields. Never contains a full PAN.
  */
 public struct ParsedReceipt: Equatable, Hashable {
@@ -926,6 +1011,14 @@ public struct ScanFrameInput: Equatable, Hashable {
      * Focus / sharpness estimate in `0.0..=1.0`.
      */
     public var sharpness: Float
+    /**
+     * Capture time in milliseconds. `0` lets the engine space frames itself.
+     */
+    public var capturedAtMs: UInt64
+    /**
+     * OCR lines already read, used only to point at missing fields.
+     */
+    public var ocrLines: [OcrLine]
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
@@ -941,7 +1034,13 @@ public struct ScanFrameInput: Equatable, Hashable {
          */curlScore: Float, 
         /**
          * Focus / sharpness estimate in `0.0..=1.0`.
-         */sharpness: Float) {
+         */sharpness: Float, 
+        /**
+         * Capture time in milliseconds. `0` lets the engine space frames itself.
+         */capturedAtMs: UInt64, 
+        /**
+         * OCR lines already read, used only to point at missing fields.
+         */ocrLines: [OcrLine]) {
         self.ocrText = ocrText
         self.meanLuminance = meanLuminance
         self.receiptLeft = receiptLeft
@@ -950,6 +1049,8 @@ public struct ScanFrameInput: Equatable, Hashable {
         self.receiptBottom = receiptBottom
         self.curlScore = curlScore
         self.sharpness = sharpness
+        self.capturedAtMs = capturedAtMs
+        self.ocrLines = ocrLines
     }
 
     
@@ -975,7 +1076,9 @@ public struct FfiConverterTypeScanFrameInput: FfiConverterRustBuffer {
                 receiptRight: FfiConverterFloat.read(from: &buf), 
                 receiptBottom: FfiConverterFloat.read(from: &buf), 
                 curlScore: FfiConverterFloat.read(from: &buf), 
-                sharpness: FfiConverterFloat.read(from: &buf)
+                sharpness: FfiConverterFloat.read(from: &buf), 
+                capturedAtMs: FfiConverterUInt64.read(from: &buf), 
+                ocrLines: FfiConverterSequenceTypeOcrLine.read(from: &buf)
         )
     }
 
@@ -988,6 +1091,8 @@ public struct FfiConverterTypeScanFrameInput: FfiConverterRustBuffer {
         FfiConverterFloat.write(value.receiptBottom, into: &buf)
         FfiConverterFloat.write(value.curlScore, into: &buf)
         FfiConverterFloat.write(value.sharpness, into: &buf)
+        FfiConverterUInt64.write(value.capturedAtMs, into: &buf)
+        FfiConverterSequenceTypeOcrLine.write(value.ocrLines, into: &buf)
     }
 }
 
@@ -1102,6 +1207,7 @@ public enum GuidanceArrow: Equatable, Hashable {
     case right
     case flatten
     case closer
+    case back
     case holdSteady
     case locked
 
@@ -1137,9 +1243,11 @@ public struct FfiConverterTypeGuidanceArrow: FfiConverterRustBuffer {
         
         case 6: return .closer
         
-        case 7: return .holdSteady
+        case 7: return .back
         
-        case 8: return .locked
+        case 8: return .holdSteady
+        
+        case 9: return .locked
         
         default: throw UniffiInternalError.unexpectedEnumCase
         }
@@ -1173,12 +1281,16 @@ public struct FfiConverterTypeGuidanceArrow: FfiConverterRustBuffer {
             writeInt(&buf, Int32(6))
         
         
-        case .holdSteady:
+        case .back:
             writeInt(&buf, Int32(7))
         
         
-        case .locked:
+        case .holdSteady:
             writeInt(&buf, Int32(8))
+        
+        
+        case .locked:
+            writeInt(&buf, Int32(9))
         
         }
     }
@@ -1422,6 +1534,31 @@ fileprivate struct FfiConverterOptionTypeParsedReceipt: FfiConverterRustBuffer {
         case 1: return try FfiConverterTypeParsedReceipt.read(from: &buf)
         default: throw UniffiInternalError.unexpectedOptionalTag
         }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeOcrLine: FfiConverterRustBuffer {
+    typealias SwiftType = [OcrLine]
+
+    public static func write(_ value: [OcrLine], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeOcrLine.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [OcrLine] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [OcrLine]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeOcrLine.read(from: &buf))
+        }
+        return seq
     }
 }
 /**

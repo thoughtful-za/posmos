@@ -12,6 +12,8 @@ fn frame(text: &str) -> ScanFrameInput {
         receipt_bottom: 0.85,
         curl_score: 0.1,
         sharpness: 0.8,
+        captured_at_ms: 0,
+        ocr_lines: Vec::new(),
     }
 }
 

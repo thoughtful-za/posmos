@@ -72,6 +72,7 @@ struct PosmosHUDView: View {
         case .right: return "arrow.right"
         case .flatten: return "rectangle.compress.vertical"
         case .closer: return "arrow.up.left.and.arrow.down.right"
+        case .back: return "arrow.down.right.and.arrow.up.left"
         case .holdSteady: return "viewfinder"
         case .locked: return "checkmark.circle"
         }

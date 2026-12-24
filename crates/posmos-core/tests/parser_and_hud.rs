@@ -26,6 +26,8 @@ fn frame(ocr: &str) -> ScanFrameInput {
         receipt_bottom: 0.85,
         curl_score: 0.05,
         sharpness: 0.8,
+        captured_at_ms: 0,
+        ocr_lines: Vec::new(),
     }
 }
 
@@ -122,12 +124,14 @@ fn first_lock_hides_prompt_and_full_lock_reaches_100() {
     assert!(!second.receipt_locked);
 
     let third = engine.process_frame(frame(SYNTHETIC_RECEIPT)).unwrap();
-    assert!(third.field_locks.terminal_id);
-    assert!(third.prompt.is_empty());
-    assert_eq!(third.lock_percent, 100);
-    assert!(third.receipt_locked);
-    assert_eq!(third.guidance, GuidanceArrow::Locked);
-    assert!(third.parsed_receipt.is_some());
+    assert!(!third.receipt_locked);
+    let fourth = engine.process_frame(frame(SYNTHETIC_RECEIPT)).unwrap();
+    assert!(fourth.field_locks.terminal_id);
+    assert!(fourth.prompt.is_empty());
+    assert_eq!(fourth.lock_percent, 100);
+    assert!(fourth.receipt_locked);
+    assert_eq!(fourth.guidance, GuidanceArrow::Locked);
+    assert!(fourth.parsed_receipt.is_some());
 }
 
 #[test]
@@ -318,7 +322,7 @@ Total:
 
 fn lock(engine: &HudEngine, ocr: &str) -> posmos_core::ScanFrameState {
     let mut state = engine.process_frame(frame(ocr)).unwrap();
-    for _ in 0..2 {
+    for _ in 0..8 {
         state = engine.process_frame(frame(ocr)).unwrap();
     }
     state
