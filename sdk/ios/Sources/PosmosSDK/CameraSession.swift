@@ -109,23 +109,31 @@ final class CameraSession: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
     }
 
     private func attemptTorch(request: Int) {
-        guard request == torchRequest, !torchUnavailable else { return }
+        guard TorchSwitch.isCurrent(request: request, latest: torchRequest), !torchUnavailable else { return }
         guard torchApplied != torchWanted else { return }
         let now = CACurrentMediaTime()
-        if lastTorchAttempt > 0, now - lastTorchAttempt < 1 {
+        if TorchSwitch.shouldDelay(wanted: torchWanted, lastAttempt: lastTorchAttempt, now: now) {
             let delay = 1 - (now - lastTorchAttempt)
             sessionQueue.asyncAfter(deadline: .now() + delay) { [weak self] in
                 self?.attemptTorch(request: request)
             }
             return
         }
-        lastTorchAttempt = now
-        guard let device, device.hasTorch else {
+        if torchWanted {
+            lastTorchAttempt = now
+        }
+        guard let device else { return }
+        guard device.hasTorch else {
             torchUnavailable = true
             return
         }
-        if applyTorch(enabled: torchWanted), request == torchRequest {
-            torchApplied = torchWanted
+        let wanted = torchWanted
+        let ok = applyTorch(enabled: wanted)
+        guard TorchSwitch.isCurrent(request: request, latest: torchRequest) else { return }
+        if ok {
+            torchApplied = wanted
+        } else if !wanted {
+            torchApplied = device.torchMode == .on
         }
     }
 
