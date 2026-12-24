@@ -232,13 +232,51 @@ fn torch_stays_on_after_the_picture_gets_bright() {
 }
 
 #[test]
-fn a_new_receipt_reset_keeps_the_torch_on() {
+fn a_public_reset_starts_the_torch_clean() {
     let engine = HudEngine::new();
     engine.process_frame(torch_frame(0.8, 1_000)).unwrap();
     engine.process_frame(torch_frame(0.1, 1_800)).unwrap();
     engine.process_frame(torch_frame(0.1, 2_200)).unwrap();
     engine.reset().unwrap();
-    let state = engine.process_frame(torch_frame(0.9, 2_400)).unwrap();
+    let state = engine.process_frame(torch_frame(0.1, 2_400)).unwrap();
+    assert!(!state.torch_recommended);
+    assert!(!state.needs_more_light);
+}
+
+#[test]
+fn a_new_receipt_inside_the_scan_keeps_the_torch_on() {
+    let engine = HudEngine::new();
+    let first = "\
+EXAMPLE PTY LTD
+05-11-2026 14:07:36
+Terminal: 12345678
+UTI: c7e19a40-5b2d-4f83-a6d1-0e94b7f2583c
+RRN: 09QwEr482913
+Auth Code: 123456
+Response Code: 00
+Total: R 187.50
+";
+    let second = first
+        .replace(
+            "c7e19a40-5b2d-4f83-a6d1-0e94b7f2583c",
+            "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+        )
+        .replace("09QwEr482913", "09QwEr000111");
+    let mut bright = torch_frame(0.8, 1_000);
+    bright.ocr_text = first.to_string();
+    engine.process_frame(bright).unwrap();
+    for at in [1_800, 2_200] {
+        let mut dark = torch_frame(0.1, at);
+        dark.ocr_text = first.to_string();
+        engine.process_frame(dark).unwrap();
+    }
+    let mut state = engine.process_frame(torch_frame(0.1, 2_400)).unwrap();
+    assert!(state.torch_recommended);
+    for at in [2_600, 2_800, 3_000] {
+        let mut next = torch_frame(0.9, at);
+        next.ocr_text = second.clone();
+        state = engine.process_frame(next).unwrap();
+    }
     assert!(state.torch_recommended);
 }
 
@@ -309,6 +347,35 @@ fn better_light_clears_the_more_light_message() {
     engine.process_frame(torch_frame(0.8, 4_400)).unwrap();
     let state = engine.process_frame(torch_frame(0.8, 4_900)).unwrap();
     assert!(!state.needs_more_light);
+    assert!(state.torch_recommended);
+}
+
+#[test]
+fn a_long_gap_does_not_count_as_darkness() {
+    let engine = HudEngine::new();
+    engine.process_frame(torch_frame(0.8, 1_000)).unwrap();
+    engine.process_frame(torch_frame(0.1, 1_800)).unwrap();
+    let state = engine
+        .process_frame(torch_frame(0.1, 1_800 + 300_000))
+        .unwrap();
+    assert!(!state.torch_recommended);
+
+    let engine = HudEngine::new();
+    torch_on(&engine);
+    engine.process_frame(torch_frame(0.1, 3_700)).unwrap();
+    let state = engine
+        .process_frame(torch_frame(0.1, 3_700 + 300_000))
+        .unwrap();
+    assert!(state.torch_recommended);
+    assert!(!state.needs_more_light);
+}
+
+#[test]
+fn frames_one_second_apart_still_turn_the_torch_on() {
+    let engine = HudEngine::new();
+    engine.process_frame(torch_frame(0.8, 1_000)).unwrap();
+    engine.process_frame(torch_frame(0.1, 2_000)).unwrap();
+    let state = engine.process_frame(torch_frame(0.1, 3_000)).unwrap();
     assert!(state.torch_recommended);
 }
 

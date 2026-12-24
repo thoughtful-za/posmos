@@ -98,11 +98,34 @@ fun PosmosScannerView(
     var clientConfig by remember { mutableStateOf<PosmosClientConfig?>(null) }
     var camera by remember { mutableStateOf<Camera?>(null) }
     var torchApplied by remember { mutableStateOf(false) }
+    var torchRequest by remember { mutableStateOf(0) }
+    var lastTorchAttempt by remember { mutableStateOf(0L) }
+    var lastTorchWanted by remember { mutableStateOf<Boolean?>(null) }
     fun setTorch(wanted: Boolean) {
-        val control = camera?.cameraControl ?: return
+        val bound = camera ?: return
+        if (!bound.cameraInfo.hasFlashUnit()) return
         if (torchApplied == wanted) return
-        control.enableTorch(wanted)
-        torchApplied = wanted
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (lastTorchWanted == wanted && lastTorchAttempt != 0L && now - lastTorchAttempt < 1_000L) {
+            return
+        }
+        lastTorchAttempt = now
+        lastTorchWanted = wanted
+        torchRequest += 1
+        val request = torchRequest
+        val future = bound.cameraControl.enableTorch(wanted)
+        future.addListener(
+            {
+                if (request != torchRequest) return@addListener
+                val ok = runCatching { future.get() }.isSuccess
+                if (ok) {
+                    torchApplied = wanted
+                } else {
+                    torchApplied = !wanted
+                }
+            },
+            ContextCompat.getMainExecutor(context),
+        )
     }
     var videoFile by remember { mutableStateOf<File?>(null) }
     var activeRecording by remember { mutableStateOf<Recording?>(null) }
@@ -131,7 +154,7 @@ fun PosmosScannerView(
             val host = activity ?: return@LifecycleEventObserver
             if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
                 wakeChanged = ScreenWake.rememberChange(wakeChanged, ScreenWake.begin(host))
-                if (completion == null) {
+                if (completion == null && !submitting) {
                     setTorch(hud.torchRecommended)
                 }
             } else if (event == androidx.lifecycle.Lifecycle.Event.ON_PAUSE) {
@@ -202,7 +225,7 @@ fun PosmosScannerView(
                                     uprightHeight = imageH
                                     if (state.receiptLocked) {
                                         setTorch(false)
-                                    } else if (completion == null) {
+                                    } else if (completion == null && !submitting) {
                                         setTorch(state.torchRecommended)
                                     }
                                     if (state.receiptLocked && state.parsedReceipt != null && !submitting) {

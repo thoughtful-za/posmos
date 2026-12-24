@@ -17,6 +17,7 @@ const TORCH_ON_BELOW: f32 = 0.32;
 const TORCH_STARTUP_MS: u64 = 800;
 const TORCH_DARK_MS: u64 = 400;
 const TORCH_SETTLE_MS: u64 = 1_500;
+const TORCH_GAP_MS: u64 = 2_000;
 const MORE_LIGHT_HOLD_MS: u64 = 500;
 const MORE_LIGHT_CLEAR_ABOVE: f32 = 0.44;
 const CURL_FLATTEN_ABOVE: f32 = 0.45;
@@ -145,6 +146,7 @@ struct HudEngineInner {
     needs_more_light: bool,
     still_dark_since_ms: Option<u64>,
     bright_since_ms: Option<u64>,
+    last_frame_ms: Option<u64>,
     shown_percent: u8,
     clock_ms: u64,
     foreign_streak: u8,
@@ -170,26 +172,11 @@ impl HudEngine {
         })
     }
 
+    /// Start a new scan. Torch, more-light and start-up timing are cleared.
     pub fn reset(&self) -> Result<(), PosmosError> {
         let mut inner = self.inner.lock().map_err(|_| PosmosError::Internal)?;
         let profile = inner.profile_id;
-        let torch = inner.torch_on;
-        let scan_started_ms = inner.scan_started_ms;
-        let dark_since_ms = inner.dark_since_ms;
-        let torch_asked_at_ms = inner.torch_asked_at_ms;
-        let needs_more_light = inner.needs_more_light;
-        let still_dark_since_ms = inner.still_dark_since_ms;
-        let bright_since_ms = inner.bright_since_ms;
-        let clock = inner.clock_ms;
         *inner = HudEngineInner::fresh(profile);
-        inner.torch_on = torch;
-        inner.scan_started_ms = scan_started_ms;
-        inner.dark_since_ms = dark_since_ms;
-        inner.torch_asked_at_ms = torch_asked_at_ms;
-        inner.needs_more_light = needs_more_light;
-        inner.still_dark_since_ms = still_dark_since_ms;
-        inner.bright_since_ms = bright_since_ms;
-        inner.clock_ms = clock;
         Ok(())
     }
 
@@ -215,6 +202,7 @@ impl HudEngineInner {
             needs_more_light: false,
             still_dark_since_ms: None,
             bright_since_ms: None,
+            last_frame_ms: None,
             shown_percent: 0,
             clock_ms: 0,
             foreign_streak: 0,
@@ -297,6 +285,17 @@ impl HudEngineInner {
             self.clock_ms = input.captured_at_ms;
             input.captured_at_ms
         };
+        if let Some(previous) = self.last_frame_ms {
+            if now.saturating_sub(previous) > TORCH_GAP_MS {
+                self.dark_since_ms = None;
+                self.still_dark_since_ms = None;
+                self.bright_since_ms = None;
+                if self.torch_on {
+                    self.torch_asked_at_ms = Some(now);
+                }
+            }
+        }
+        self.last_frame_ms = Some(now);
         self.update_torch(input.mean_luminance.clamp(0.0, 1.0), now);
 
         let partial = if input.ocr_text.trim().is_empty() {
@@ -324,6 +323,7 @@ impl HudEngineInner {
                     let needs_more_light = self.needs_more_light;
                     let still_dark_since_ms = self.still_dark_since_ms;
                     let bright_since_ms = self.bright_since_ms;
+                    let last_frame_ms = self.last_frame_ms;
                     let clock = self.clock_ms;
                     *self = Self::fresh(profile);
                     self.torch_on = torch;
@@ -333,6 +333,7 @@ impl HudEngineInner {
                     self.needs_more_light = needs_more_light;
                     self.still_dark_since_ms = still_dark_since_ms;
                     self.bright_since_ms = bright_since_ms;
+                    self.last_frame_ms = last_frame_ms;
                     self.clock_ms = clock;
                     self.record(&values, now);
                 }

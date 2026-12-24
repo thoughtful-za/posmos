@@ -33,6 +33,10 @@ final class CameraSession: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
     private var smoothedQuad: ReceiptQuad?
     private var ocrFrames = 0
     private var torchApplied = false
+    private var torchWanted = false
+    private var torchUnavailable = false
+    private var torchRequest = 0
+    private var lastTorchAttempt: CFTimeInterval = 0
 
     func configure() throws {
         captureSession.beginConfiguration()
@@ -84,7 +88,9 @@ final class CameraSession: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
     func stop() {
         sessionQueue.async { [weak self] in
             guard let self else { return }
-            self.applyTorch(enabled: false)
+            self.torchWanted = false
+            self.torchRequest += 1
+            _ = self.applyTorch(enabled: false)
             self.torchApplied = false
             if self.movieOutput.isRecording {
                 self.movieOutput.stopRecording()
@@ -95,9 +101,31 @@ final class CameraSession: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
 
     func setTorch(enabled: Bool) {
         sessionQueue.async { [weak self] in
-            guard let self, self.torchApplied != enabled else { return }
-            self.applyTorch(enabled: enabled)
-            self.torchApplied = enabled
+            guard let self else { return }
+            self.torchWanted = enabled
+            self.torchRequest += 1
+            self.attemptTorch(request: self.torchRequest)
+        }
+    }
+
+    private func attemptTorch(request: Int) {
+        guard request == torchRequest, !torchUnavailable else { return }
+        guard torchApplied != torchWanted else { return }
+        let now = CACurrentMediaTime()
+        if lastTorchAttempt > 0, now - lastTorchAttempt < 1 {
+            let delay = 1 - (now - lastTorchAttempt)
+            sessionQueue.asyncAfter(deadline: .now() + delay) { [weak self] in
+                self?.attemptTorch(request: request)
+            }
+            return
+        }
+        lastTorchAttempt = now
+        guard let device, device.hasTorch else {
+            torchUnavailable = true
+            return
+        }
+        if applyTorch(enabled: torchWanted), request == torchRequest {
+            torchApplied = torchWanted
         }
     }
 
@@ -123,14 +151,16 @@ final class CameraSession: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
         }
     }
 
-    private func applyTorch(enabled: Bool) {
-        guard let device, device.hasTorch else { return }
+    private func applyTorch(enabled: Bool) -> Bool {
+        guard let device, device.hasTorch else { return false }
         do {
             try device.lockForConfiguration()
             device.torchMode = enabled ? .on : .off
             device.unlockForConfiguration()
+            return true
         } catch {
             // Torch is best-effort; scanning continues without it.
+            return false
         }
     }
 

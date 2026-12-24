@@ -169,7 +169,7 @@ final class ScannerModel: NSObject, ObservableObject, CameraSessionDelegate {
     }
 
     func enterForeground() {
-        guard completion == nil else { return }
+        guard completion == nil, !submitting else { return }
         camera.setTorch(enabled: hudState.torchRecommended)
     }
 
@@ -198,11 +198,10 @@ final class ScannerModel: NSObject, ObservableObject, CameraSessionDelegate {
             ocrLines: ocrLines
         )
         guard let state = try? engine.processFrame(input: input) else {
-            camera.setTorch(enabled: false)
             return
         }
         hudState = state
-        if !state.receiptLocked {
+        if !state.receiptLocked, !submitting, completion == nil {
             camera.setTorch(enabled: state.torchRecommended)
         }
         #if DEBUG
