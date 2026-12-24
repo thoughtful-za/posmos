@@ -14,7 +14,7 @@ mod receipt;
 mod validate;
 
 pub use error::PosmosError;
-pub use hud::{FieldLocks, GuidanceArrow, HudEngine, ScanFrameInput, ScanFrameState};
+pub use hud::{FieldLocks, GuidanceArrow, HudEngine, OcrLine, ScanFrameInput, ScanFrameState};
 pub use pan::{
     contains_unmasked_pan, contains_unmasked_pan_in_ocr, dedup_key_exempt, redact_pans_in_place,
     scan_pan, uuid_field_exempt, MAX_OCR_BYTES,

@@ -209,6 +209,7 @@ private fun arrowGlyph(guidance: GuidanceArrow): String = when (guidance) {
     GuidanceArrow.RIGHT -> "→"
     GuidanceArrow.FLATTEN -> "▭"
     GuidanceArrow.CLOSER -> "＋"
+    GuidanceArrow.BACK -> "－"
     GuidanceArrow.HOLD_STEADY -> "◎"
     GuidanceArrow.LOCKED -> "✓"
 }

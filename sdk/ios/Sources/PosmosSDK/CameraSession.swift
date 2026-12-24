@@ -1,6 +1,7 @@
 import AVFoundation
 import CoreImage
 import Foundation
+import QuartzCore
 import Vision
 
 protocol CameraSessionDelegate: AnyObject {
@@ -10,7 +11,8 @@ protocol CameraSessionDelegate: AnyObject {
         luminance: Float,
         sharpness: Float,
         receiptQuad: ReceiptQuad?,
-        imageSize: CGSize
+        imageSize: CGSize,
+        ocrLines: [OcrLine]
     )
     func cameraSessionDidFinishRecording(_ session: CameraSession, fileURL: URL?)
     func cameraSession(_ session: CameraSession, recordingChanged isRecording: Bool)
@@ -25,10 +27,11 @@ final class CameraSession: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
     private let movieOutput = AVCaptureMovieFileOutput()
     private let sessionQueue = DispatchQueue(label: "com.posmos.sdk.camera")
     private var device: AVCaptureDevice?
-    private var lastOCR = Date.distantPast
+    private var lastOCR: CFTimeInterval = 0
     private var recordingURL: URL?
     private var stopWhenStarted = false
     private var smoothedQuad: ReceiptQuad?
+    private var ocrFrames = 0
 
     func configure() throws {
         captureSession.beginConfiguration()
@@ -163,13 +166,18 @@ final class CameraSession: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
         didOutput sampleBuffer: CMSampleBuffer,
         from connection: AVCaptureConnection
     ) {
-        // Accurate recognition is slower, so sample about three frames a second.
-        guard Date().timeIntervalSince(lastOCR) > 0.35 else { return }
-        lastOCR = Date()
+        // Start the next read as soon as the previous one finishes, with a short gap.
+        // Late frames are discarded, so only the newest frame is kept.
+        let now = CACurrentMediaTime()
+        guard now - lastOCR >= 0.12 else { return }
+        lastOCR = now
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
 
         let luminance = Self.meanLuminance(pixelBuffer)
         let sharpness = Self.sharpness(pixelBuffer)
+        // Skip only clearly unreadable frames. Soft but readable text still goes to OCR.
+        guard sharpness >= 0.18 else { return }
+        let ocrStarted = Date()
         let request = VNRecognizeTextRequest { [weak self] request, _ in
             guard let self else { return }
             let observations = (request.results as? [VNRecognizedTextObservation]) ?? []
@@ -179,7 +187,28 @@ final class CameraSession: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
                 width: CVPixelBufferGetHeight(pixelBuffer),
                 height: CVPixelBufferGetWidth(pixelBuffer)
             )
-            let quad = self.receiptQuad(pixelBuffer: pixelBuffer, observations: observations)
+            self.ocrFrames += 1
+            let quad: ReceiptQuad?
+            if self.ocrFrames % 3 == 1 || self.smoothedQuad == nil {
+                quad = self.receiptQuad(pixelBuffer: pixelBuffer, observations: observations)
+            } else {
+                quad = self.smoothedQuad
+            }
+            let lines = observations.compactMap { observation -> OcrLine? in
+                guard let text = observation.topCandidates(1).first?.string, !text.isEmpty else { return nil }
+                let box = observation.boundingBox
+                return OcrLine(
+                    text: String(text.filter { !$0.isNumber }),
+                    top: Float(1 - box.maxY),
+                    bottom: Float(1 - box.minY),
+                    left: Float(box.minX),
+                    right: Float(box.maxX)
+                )
+            }
+            #if DEBUG
+            let ocrMs = Int(Date().timeIntervalSince(ocrStarted) * 1000)
+            print("posmos timing ocr_ms=\(ocrMs)")
+            #endif
             DispatchQueue.main.async {
                 self.delegate?.cameraSession(
                     self,
@@ -187,7 +216,8 @@ final class CameraSession: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
                     luminance: luminance,
                     sharpness: sharpness,
                     receiptQuad: quad,
-                    imageSize: imageSize
+                    imageSize: imageSize,
+                    ocrLines: lines
                 )
             }
         }
@@ -325,10 +355,44 @@ final class CameraSession: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
         return count == 0 ? 0.5 : total / count
     }
 
+    /// Laplacian variance on the luma plane, scaled into `0...1`.
     private static func sharpness(_ buffer: CVPixelBuffer) -> Float {
-        // Coarse contrast proxy; the HUD treats values below 0.35 as HoldSteady.
-        let luma = meanLuminance(buffer)
-        return min(1.0, max(0.2, luma + 0.25))
+        CVPixelBufferLockBaseAddress(buffer, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+        guard CVPixelBufferIsPlanar(buffer),
+              CVPixelBufferGetPlaneCount(buffer) > 0,
+              let base = CVPixelBufferGetBaseAddressOfPlane(buffer, 0)
+        else { return 0.5 }
+        let width = CVPixelBufferGetWidthOfPlane(buffer, 0)
+        let height = CVPixelBufferGetHeightOfPlane(buffer, 0)
+        let bytesPerRow = CVPixelBufferGetBytesPerRowOfPlane(buffer, 0)
+        guard width > 4, height > 4 else { return 0.5 }
+        let ptr = base.assumingMemoryBound(to: UInt8.self)
+        var sum: Double = 0
+        var sumSq: Double = 0
+        var count: Double = 0
+        var y = 2
+        while y < height - 2 {
+            var x = 2
+            while x < width - 2 {
+                let center = Int(ptr[y * bytesPerRow + x])
+                let lap = Int(ptr[(y - 1) * bytesPerRow + x])
+                    + Int(ptr[(y + 1) * bytesPerRow + x])
+                    + Int(ptr[y * bytesPerRow + x - 1])
+                    + Int(ptr[y * bytesPerRow + x + 1])
+                    - 4 * center
+                let value = Double(lap)
+                sum += value
+                sumSq += value * value
+                count += 1
+                x += 4
+            }
+            y += 4
+        }
+        guard count > 0 else { return 0.5 }
+        let mean = sum / count
+        let variance = max(0, sumSq / count - mean * mean)
+        return Float(min(1, variance / 180))
     }
 }
 

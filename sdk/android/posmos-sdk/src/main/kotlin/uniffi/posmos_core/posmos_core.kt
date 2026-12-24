@@ -1054,6 +1054,29 @@ public object FfiConverterUByte: FfiConverter<UByte, Byte> {
 /**
  * @suppress
  */
+public object FfiConverterULong: FfiConverter<ULong, Long> {
+    override fun lift(value: Long): ULong {
+        return value.toULong()
+    }
+
+    override fun read(buf: ByteBuffer): ULong {
+        return lift(buf.getLong())
+    }
+
+    override fun lower(value: ULong): Long {
+        return value.toLong()
+    }
+
+    override fun allocationSize(value: ULong) = 8UL
+
+    override fun write(value: ULong, buf: ByteBuffer) {
+        buf.putLong(value.toLong())
+    }
+}
+
+/**
+ * @suppress
+ */
 public object FfiConverterLong: FfiConverter<Long, Long> {
     override fun lift(value: Long): Long {
         return value
@@ -1542,6 +1565,62 @@ public object FfiConverterTypeFieldLocks: FfiConverterRustBuffer<FieldLocks> {
 
 
 /**
+ * One OCR line in upright normalised coordinates, origin at the top left.
+ */
+data class OcrLine (
+    var `text`: kotlin.String
+    , 
+    var `top`: kotlin.Float
+    , 
+    var `bottom`: kotlin.Float
+    , 
+    var `left`: kotlin.Float
+    , 
+    var `right`: kotlin.Float
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeOcrLine: FfiConverterRustBuffer<OcrLine> {
+    override fun read(buf: ByteBuffer): OcrLine {
+        return OcrLine(
+            FfiConverterString.read(buf),
+            FfiConverterFloat.read(buf),
+            FfiConverterFloat.read(buf),
+            FfiConverterFloat.read(buf),
+            FfiConverterFloat.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: OcrLine) = (
+            FfiConverterString.allocationSize(value.`text`) +
+            FfiConverterFloat.allocationSize(value.`top`) +
+            FfiConverterFloat.allocationSize(value.`bottom`) +
+            FfiConverterFloat.allocationSize(value.`left`) +
+            FfiConverterFloat.allocationSize(value.`right`)
+    )
+
+    override fun write(value: OcrLine, buf: ByteBuffer) {
+            FfiConverterString.write(value.`text`, buf)
+            FfiConverterFloat.write(value.`top`, buf)
+            FfiConverterFloat.write(value.`bottom`, buf)
+            FfiConverterFloat.write(value.`left`, buf)
+            FfiConverterFloat.write(value.`right`, buf)
+    }
+}
+
+
+
+/**
  * Parsed and validated receipt fields. Never contains a full PAN.
  */
 data class ParsedReceipt (
@@ -1658,6 +1737,16 @@ data class ScanFrameInput (
      * Focus / sharpness estimate in `0.0..=1.0`.
      */
     var `sharpness`: kotlin.Float
+    , 
+    /**
+     * Capture time in milliseconds. `0` lets the engine space frames itself.
+     */
+    var `capturedAtMs`: kotlin.ULong
+    , 
+    /**
+     * OCR lines already read, used only to point at missing fields.
+     */
+    var `ocrLines`: List<OcrLine>
     
 ){
     
@@ -1682,6 +1771,8 @@ public object FfiConverterTypeScanFrameInput: FfiConverterRustBuffer<ScanFrameIn
             FfiConverterFloat.read(buf),
             FfiConverterFloat.read(buf),
             FfiConverterFloat.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterSequenceTypeOcrLine.read(buf),
         )
     }
 
@@ -1693,7 +1784,9 @@ public object FfiConverterTypeScanFrameInput: FfiConverterRustBuffer<ScanFrameIn
             FfiConverterFloat.allocationSize(value.`receiptRight`) +
             FfiConverterFloat.allocationSize(value.`receiptBottom`) +
             FfiConverterFloat.allocationSize(value.`curlScore`) +
-            FfiConverterFloat.allocationSize(value.`sharpness`)
+            FfiConverterFloat.allocationSize(value.`sharpness`) +
+            FfiConverterULong.allocationSize(value.`capturedAtMs`) +
+            FfiConverterSequenceTypeOcrLine.allocationSize(value.`ocrLines`)
     )
 
     override fun write(value: ScanFrameInput, buf: ByteBuffer) {
@@ -1705,6 +1798,8 @@ public object FfiConverterTypeScanFrameInput: FfiConverterRustBuffer<ScanFrameIn
             FfiConverterFloat.write(value.`receiptBottom`, buf)
             FfiConverterFloat.write(value.`curlScore`, buf)
             FfiConverterFloat.write(value.`sharpness`, buf)
+            FfiConverterULong.write(value.`capturedAtMs`, buf)
+            FfiConverterSequenceTypeOcrLine.write(value.`ocrLines`, buf)
     }
 }
 
@@ -1791,6 +1886,7 @@ enum class GuidanceArrow {
     RIGHT,
     FLATTEN,
     CLOSER,
+    BACK,
     HOLD_STEADY,
     LOCKED;
 
@@ -2070,6 +2166,34 @@ public object FfiConverterOptionalTypeParsedReceipt: FfiConverterRustBuffer<Pars
         } else {
             buf.put(1)
             FfiConverterTypeParsedReceipt.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeOcrLine: FfiConverterRustBuffer<List<OcrLine>> {
+    override fun read(buf: ByteBuffer): List<OcrLine> {
+        val len = buf.getInt()
+        return List<OcrLine>(len) {
+            FfiConverterTypeOcrLine.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<OcrLine>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeOcrLine.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<OcrLine>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeOcrLine.write(it, buf)
         }
     }
 }
