@@ -16,10 +16,9 @@ class TorchRequest {
 
     /** Returns the new request id when the camera must be asked, or null to skip. */
     fun begin(wanted: Boolean): Int? {
-        val mustSendOff = !wanted && (applied || requested == true || inFlight)
-        val alreadySettled = applied == wanted && requested == wanted && !inFlight
-        if (!mustSendOff && alreadySettled) return null
-        if (wanted && requested == true && inFlight) return null
+        if (requested == wanted && inFlight) return null
+        if (!wanted && !applied && requested != true && !inFlight) return null
+        if (wanted && applied && requested == true && !inFlight) return null
         requested = wanted
         inFlight = true
         requestId += 1

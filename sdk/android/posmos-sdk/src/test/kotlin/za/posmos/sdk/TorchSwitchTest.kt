@@ -54,6 +54,42 @@ class TorchSwitchTest {
     }
 
     @Test
+    fun repeatedOffWhileOffIsPendingSendsOnce() {
+        val torch = TorchRequest()
+        torch.begin(true)
+        val firstOff = torch.begin(false)
+        assertTrue(firstOff != null)
+        assertTrue(torch.begin(false) == null)
+        assertTrue(torch.begin(false) == null)
+    }
+
+    @Test
+    fun freshOffSendsNothing() {
+        val torch = TorchRequest()
+        assertTrue(torch.begin(false) == null)
+        assertFalse(torch.inFlight)
+    }
+
+    @Test
+    fun offAfterFailedOffWithTorchStillOnIsSentAgain() {
+        val torch = TorchRequest()
+        val on = torch.begin(true)!!
+        torch.complete(on, success = true, wanted = true, observedOn = true)
+        val off = torch.begin(false)!!
+        torch.complete(off, success = false, wanted = false, observedOn = true)
+        assertTrue(torch.applied)
+        assertTrue(torch.begin(false) != null)
+    }
+
+    @Test
+    fun onAfterFailedOnIsAllowedAgain() {
+        val torch = TorchRequest()
+        val on = torch.begin(true)!!
+        torch.complete(on, success = false, wanted = true, observedOn = false)
+        assertTrue(torch.begin(true) != null)
+    }
+
+    @Test
     fun finishWhileOnIsPendingTurnsTheTorchOff() {
         val torch = TorchRequest()
         val on = torch.begin(true)!!
