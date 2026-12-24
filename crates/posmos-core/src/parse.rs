@@ -150,23 +150,9 @@ fn extract_amount_cents(text: &str, profile: &ReceiptProfile) -> Option<i64> {
             search_from = idx + label.len();
         }
     }
-    found
-        .or_else(|| {
-            find_label_value(text, profile.amount_labels).and_then(|raw| parse_amount_cents(&raw))
-        })
-        .or_else(|| {
-            let last = text
-                .lines()
-                .rev()
-                .find(|line| !line.trim().is_empty())
-                .unwrap_or("");
-            let upper = last.to_ascii_uppercase();
-            if upper.contains("TOTAL") || upper.contains("AMOUNT") || last.contains('R') {
-                parse_amount_cents(last)
-            } else {
-                None
-            }
-        })
+    found.or_else(|| {
+        find_label_value(text, profile.amount_labels).and_then(|raw| parse_amount_cents(&raw))
+    })
 }
 
 fn extract_masked_last4(

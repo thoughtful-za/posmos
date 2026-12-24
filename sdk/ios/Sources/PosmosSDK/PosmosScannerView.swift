@@ -179,7 +179,7 @@ final class ScannerModel: NSObject, ObservableObject, CameraSessionDelegate {
             receiptBottom: Float(box.maxY),
             curlScore: 0.1,
             sharpness: sharpness,
-            capturedAtMs: UInt64(Date().timeIntervalSince1970 * 1000),
+            capturedAtMs: UInt64(CACurrentMediaTime() * 1000),
             ocrLines: ocrLines
         )
         guard let state = try? engine.processFrame(input: input) else { return }

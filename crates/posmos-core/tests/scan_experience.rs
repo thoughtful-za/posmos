@@ -299,6 +299,168 @@ fn seeded_noisy_sequences_never_drop_mix_or_submit_a_wrong_value() {
 }
 
 #[test]
+fn alternating_wrong_reads_do_not_lock_the_wrong_rrn() {
+    let engine = HudEngine::new();
+    let wrong = SLIP.replace("09QwEr482913", "09QwEr000000");
+    let mut last = engine.process_frame(frame(&wrong)).unwrap();
+    for text in [SLIP, wrong.as_str(), "", wrong.as_str(), "", wrong.as_str()] {
+        last = engine.process_frame(frame(text)).unwrap();
+    }
+    if let Some(receipt) = last.parsed_receipt.as_ref() {
+        assert_eq!(receipt.rrn, "09QwEr482913");
+    } else {
+        assert!(!last.receipt_locked);
+    }
+}
+
+#[test]
+fn one_wrong_value_does_not_lock_against_scattered_rivals() {
+    let engine = HudEngine::new();
+    let rivals = [
+        "09QwEr000000",
+        "09QwEr000001",
+        "09QwEr000000",
+        "09QwEr000002",
+        "09QwEr000000",
+        "09QwEr482913",
+        "09QwEr000003",
+        "09QwEr000000",
+    ];
+    let mut last = engine.process_frame(frame(SLIP)).unwrap();
+    for rrn in rivals {
+        last = engine
+            .process_frame(frame(&SLIP.replace("09QwEr482913", rrn)))
+            .unwrap();
+    }
+    if let Some(receipt) = last.parsed_receipt.as_ref() {
+        assert_eq!(receipt.rrn, "09QwEr482913");
+    }
+    assert_ne!(
+        last.parsed_receipt
+            .as_ref()
+            .map(|receipt| receipt.rrn.as_str()),
+        Some("09QwEr000000")
+    );
+}
+
+#[test]
+fn scattered_uti_misreads_do_not_block_the_right_value() {
+    let engine = HudEngine::new();
+    let mut state = engine.process_frame(frame(SLIP)).unwrap();
+    for index in 0..8 {
+        let text = if index % 3 == 0 {
+            SLIP.replace(
+                "c7e19a40-5b2d-4f83-a6d1-0e94b7f2583c",
+                &format!("c7e19a40-5b2d-4f83-a6d1-0e94b7f2583{index}"),
+            )
+        } else {
+            SLIP.to_string()
+        };
+        state = engine.process_frame(frame(&text)).unwrap();
+    }
+    assert!(state.receipt_locked);
+    assert_eq!(
+        state.parsed_receipt.unwrap().uti,
+        "c7e19a40-5b2d-4f83-a6d1-0e94b7f2583c"
+    );
+}
+
+#[test]
+fn unlabelled_amount_does_not_lock_or_outrank_the_total() {
+    let engine = HudEngine::new();
+    let top = "\
+05-11-2026 14:07:36
+Terminal: 12345678
+UTI: c7e19a40-5b2d-4f83-a6d1-0e94b7f2583c
+RRN: 09QwEr482913
+Auth Code: 123456
+Response Code: 00
+R 12.00
+";
+    for _ in 0..8 {
+        let state = engine.process_frame(frame(top)).unwrap();
+        assert!(!state.field_locks.total_amount_cents);
+        assert!(!state.receipt_locked);
+    }
+    let bottom = format!("{top}Total: R 187.50\n");
+    let state = feed(&engine, &bottom, 6);
+    assert!(state.receipt_locked);
+    assert_eq!(state.parsed_receipt.unwrap().total_amount_cents, 18750);
+}
+
+#[test]
+fn three_different_identity_misreads_do_not_reset_the_scan() {
+    let engine = HudEngine::new();
+    let locked = feed(&engine, SLIP, 4);
+    assert_eq!(locked.lock_percent, 100);
+    for suffix in ["aaaa", "bbbb", "cccc"] {
+        let misread = SLIP
+            .replace("09QwEr482913", &format!("09QwEr{suffix}"))
+            .replace("0e94b7f2583c", &format!("0e94b7f2{suffix}"));
+        let state = engine.process_frame(frame(&misread)).unwrap();
+        assert_eq!(state.lock_percent, 100);
+        assert!(state.field_locks.uti);
+    }
+}
+
+#[test]
+fn untied_fields_ask_to_move_back() {
+    let engine = HudEngine::new();
+    let top = "\
+05-11-2026 14:07:36
+Terminal: 12345678
+Auth Code: 123456
+Total: R 187.50
+";
+    let bottom = "\
+Terminal: 12345678
+UTI: c7e19a40-5b2d-4f83-a6d1-0e94b7f2583c
+RRN: 09QwEr482913
+Response Code: 00
+Total: R 187.50
+";
+    for _ in 0..6 {
+        engine.process_frame(frame(top)).unwrap();
+        engine.process_frame(frame(bottom)).unwrap();
+    }
+    let mut state = engine.process_frame(frame(bottom)).unwrap();
+    for _ in 0..4 {
+        state = engine.process_frame(frame(bottom)).unwrap();
+    }
+    assert_eq!(state.field_locks.locked_count(), 7);
+    assert!(!state.receipt_locked);
+    assert_eq!(state.guidance, GuidanceArrow::Back);
+}
+
+#[test]
+fn profile_aliases_point_at_the_missing_amount() {
+    let engine = HudEngine::new();
+    let upper = "\
+05-11-2026 14:07:36
+TID: 12345678
+UTI: c7e19a40-5b2d-4f83-a6d1-0e94b7f2583c
+RETRIEVAL REF: 09QwEr482913
+APPROVAL CODE: 123456
+RESP CODE: 00
+";
+    feed(&engine, upper, 4);
+    let mut input = frame(upper);
+    input.receipt_bottom = 0.99;
+    input.captured_at_ms = 4_000;
+    input.ocr_lines = vec![OcrLine {
+        text: "RESP CODE: 00".into(),
+        top: 0.7,
+        bottom: 0.74,
+        left: 0.2,
+        right: 0.8,
+    }];
+    engine.process_frame(input.clone()).unwrap();
+    input.captured_at_ms = 5_000;
+    let state = engine.process_frame(input).unwrap();
+    assert_eq!(state.guidance, GuidanceArrow::Down);
+}
+
+#[test]
 fn before_and_after_frames_to_lock() {
     // Old rule: three consecutive agreeing frames. A miss made the next correct
     // read start again, so a field seen every other frame never locked.

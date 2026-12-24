@@ -103,7 +103,7 @@ fun PosmosScannerView(
     var receiptBox by remember { mutableStateOf<FloatArray?>(null) }
     var uprightWidth by remember { mutableStateOf(720f) }
     var uprightHeight by remember { mutableStateOf(1280f) }
-    val activity = context as? android.app.Activity
+    val activity = ScreenWake.findActivity(context)
     var wakeChanged by remember { mutableStateOf(false) }
     val lifecycleOwnerForWake = LocalLifecycleOwner.current
 
@@ -122,14 +122,14 @@ fun PosmosScannerView(
         val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
             val host = activity ?: return@LifecycleEventObserver
             if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
-                wakeChanged = ScreenWake.begin(host)
+                wakeChanged = ScreenWake.rememberChange(wakeChanged, ScreenWake.begin(host))
             } else if (event == androidx.lifecycle.Lifecycle.Event.ON_PAUSE) {
                 ScreenWake.end(host, wakeChanged)
                 wakeChanged = false
             }
         }
         lifecycleOwnerForWake.lifecycle.addObserver(observer)
-        activity?.let { wakeChanged = ScreenWake.begin(it) }
+        activity?.let { wakeChanged = ScreenWake.rememberChange(wakeChanged, ScreenWake.begin(it)) }
         onDispose {
             lifecycleOwnerForWake.lifecycle.removeObserver(observer)
             activity?.let { ScreenWake.end(it, wakeChanged) }
@@ -293,7 +293,21 @@ private fun processFrame(
     }
     val input = InputImage.fromMediaImage(media, image.imageInfo.rotationDegrees)
     val luminance = meanLuminance(image)
-    recognizer.process(input)
+    val closed = java.util.concurrent.atomic.AtomicBoolean(false)
+    fun closeOnce() {
+        val close = Runnable {
+            if (closed.compareAndSet(false, true)) {
+                image.close()
+            }
+        }
+        try {
+            callbackExecutor.execute(close)
+        } catch (_: Exception) {
+            close.run()
+        }
+    }
+    try {
+        recognizer.process(input)
         .addOnSuccessListener(callbackExecutor) { text ->
             val fragments = text.textBlocks.flatMap { block ->
                 block.lines.mapNotNull { line ->
@@ -314,10 +328,9 @@ private fun processFrame(
             val redacted = redactOcrText(rebuilt)
             val upright = uprightSize(image.width, image.height, image.imageInfo.rotationDegrees)
             val box = chooseReceiptBox(brightReceiptBox(image), textUnion(fragments))
-            val sharpness = blurScore(image)
             val lines = fragments.map { fragment ->
                 uniffi.posmos_core.OcrLine(
-                    text = fragment.text,
+                    text = fragment.text.replace(Regex("[0-9]"), ""),
                     top = fragment.top,
                     bottom = fragment.bottom,
                     left = fragment.left,
@@ -343,8 +356,13 @@ private fun processFrame(
             if (state != null) {
                 onState(state, box, upright.first.toFloat(), upright.second.toFloat())
             }
+            closeOnce()
         }
-        .addOnCompleteListener { image.close() }
+        .addOnFailureListener(callbackExecutor) { closeOnce() }
+        .addOnCompleteListener(callbackExecutor) { closeOnce() }
+    } catch (_: Exception) {
+        closeOnce()
+    }
 }
 
 /** Bright slip against a darker surround. Null when no compact region is found. */

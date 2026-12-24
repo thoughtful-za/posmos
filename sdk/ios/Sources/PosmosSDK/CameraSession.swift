@@ -1,6 +1,7 @@
 import AVFoundation
 import CoreImage
 import Foundation
+import QuartzCore
 import Vision
 
 protocol CameraSessionDelegate: AnyObject {
@@ -26,7 +27,7 @@ final class CameraSession: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
     private let movieOutput = AVCaptureMovieFileOutput()
     private let sessionQueue = DispatchQueue(label: "com.posmos.sdk.camera")
     private var device: AVCaptureDevice?
-    private var lastOCR = Date.distantPast
+    private var lastOCR: CFTimeInterval = 0
     private var recordingURL: URL?
     private var stopWhenStarted = false
     private var smoothedQuad: ReceiptQuad?
@@ -167,8 +168,9 @@ final class CameraSession: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
     ) {
         // Start the next read as soon as the previous one finishes, with a short gap.
         // Late frames are discarded, so only the newest frame is kept.
-        guard Date().timeIntervalSince(lastOCR) >= 0.12 else { return }
-        lastOCR = Date()
+        let now = CACurrentMediaTime()
+        guard now - lastOCR >= 0.12 else { return }
+        lastOCR = now
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
 
         let luminance = Self.meanLuminance(pixelBuffer)
@@ -196,7 +198,7 @@ final class CameraSession: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
                 guard let text = observation.topCandidates(1).first?.string, !text.isEmpty else { return nil }
                 let box = observation.boundingBox
                 return OcrLine(
-                    text: text,
+                    text: String(text.filter { !$0.isNumber }),
                     top: Float(1 - box.maxY),
                     bottom: Float(1 - box.minY),
                     left: Float(box.minX),

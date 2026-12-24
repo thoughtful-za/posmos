@@ -10,4 +10,12 @@ class ScreenWakeTest {
         assertFalse(ScreenWake.shouldTakeOver(alreadyKeepingAwake = true))
         assertTrue(ScreenWake.shouldTakeOver(alreadyKeepingAwake = false))
     }
+
+    @Test
+    fun resumeThenBeginDoesNotForgetThatTheScannerChangedTheFlag() {
+        var wakeChanged = false
+        wakeChanged = ScreenWake.rememberChange(wakeChanged, true)
+        wakeChanged = ScreenWake.rememberChange(wakeChanged, false)
+        assertTrue(wakeChanged)
+    }
 }

@@ -9,7 +9,6 @@ use crate::receipt::{ParsedReceipt, PartialReceipt};
 use crate::validate::validate_partial;
 
 const LOCK_VOTES: u32 = 4;
-const LOCK_LEAD: u32 = 3;
 const LOCK_SPAN_MS: u64 = 600;
 const VOTE_GAP_MS: u64 = 150;
 const AUTO_FRAME_MS: u64 = 200;
@@ -137,6 +136,8 @@ struct HudEngineInner {
     shown_percent: u8,
     clock_ms: u64,
     foreign_streak: u8,
+    foreign_uti: Option<String>,
+    foreign_rrn: Option<String>,
     guidance: GuidanceArrow,
     guidance_since_ms: u64,
     pending_guidance: Option<GuidanceArrow>,
@@ -185,6 +186,8 @@ impl HudEngineInner {
             shown_percent: 0,
             clock_ms: 0,
             foreign_streak: 0,
+            foreign_uti: None,
+            foreign_rrn: None,
             guidance: GuidanceArrow::Closer,
             guidance_since_ms: 0,
             pending_guidance: None,
@@ -219,7 +222,13 @@ impl HudEngineInner {
 
         if values.iter().any(Option::is_some) {
             if self.is_foreign(&values) {
-                self.foreign_streak = self.foreign_streak.saturating_add(1);
+                if self.same_foreign_identity(&values) {
+                    self.foreign_streak = self.foreign_streak.saturating_add(1);
+                } else {
+                    self.foreign_streak = 1;
+                    self.foreign_uti = values[2].clone();
+                    self.foreign_rrn = values[3].clone();
+                }
                 if self.foreign_streak >= FOREIGN_FRAMES {
                     let profile = self.profile_id;
                     let torch = self.torch_on;
@@ -230,8 +239,10 @@ impl HudEngineInner {
                     self.record(&values, now);
                 }
             } else {
-                if self.matches_current(&values) {
+                if self.matches_current(&values) || self.matches_locked_links(&values) {
                     self.foreign_streak = 0;
+                    self.foreign_uti = None;
+                    self.foreign_rrn = None;
                 }
                 self.record(&values, now);
             }
@@ -277,7 +288,7 @@ impl HudEngineInner {
         } else {
             String::new()
         };
-        let wanted = self.choose_guidance(&input, receipt_locked, &found);
+        let wanted = self.choose_guidance(&input, receipt_locked, &found, chained);
         let guidance = self.stabilize_guidance(wanted, now);
 
         Ok(ScanFrameState {
@@ -369,6 +380,33 @@ impl HudEngineInner {
         matches_identity(values, uti.as_deref(), rrn.as_deref())
     }
 
+    fn same_foreign_identity(&self, values: &[Option<String>; 7]) -> bool {
+        matches_identity(
+            values,
+            self.foreign_uti.as_deref(),
+            self.foreign_rrn.as_deref(),
+        )
+    }
+
+    /// A frame that agrees with a locked UTI, RRN, auth code or date/time, and
+    /// conflicts with none of those locked fields, is still this receipt.
+    fn matches_locked_links(&self, values: &[Option<String>; 7]) -> bool {
+        let mut matched = false;
+        for index in [0usize, 2, 3, 4] {
+            let Some(locked) = self.fields[index].locked_value.as_deref() else {
+                continue;
+            };
+            let Some(seen) = values[index].as_deref() else {
+                continue;
+            };
+            if locked != seen {
+                return false;
+            }
+            matched = true;
+        }
+        matched
+    }
+
     fn is_foreign(&self, values: &[Option<String>; 7]) -> bool {
         let (uti, rrn) = self.current_identity();
         if uti.is_none() && rrn.is_none() {
@@ -431,12 +469,45 @@ impl HudEngineInner {
                 for other in rest {
                     union(&mut parent, first, *other);
                 }
-                for index in present {
-                    if !link(index) {
-                        union(&mut parent, first, index);
+            }
+        }
+        // A non-link field may attach to a link group, but it must not join two
+        // groups. Terminal, amount and response code can repeat across receipts.
+        let mut attached = [false; 7];
+        for index in 0..7 {
+            if link(index) {
+                attached[index] = true;
+                continue;
+            }
+            let mut roots = Vec::new();
+            for sighting in &self.sightings {
+                let value = locked
+                    .iter()
+                    .find(|(locked_index, _)| *locked_index == index)
+                    .map(|(_, value)| value);
+                if sighting[index].as_ref() != value {
+                    continue;
+                }
+                for link_index in [0usize, 2, 3, 4] {
+                    let link_value = locked
+                        .iter()
+                        .find(|(locked_index, _)| *locked_index == link_index)
+                        .map(|(_, value)| value);
+                    if sighting[link_index].as_ref() == link_value {
+                        let root = find(&mut parent, link_index);
+                        if !roots.contains(&root) {
+                            roots.push(root);
+                        }
                     }
                 }
             }
+            if roots.len() == 1 {
+                union(&mut parent, roots[0], index);
+                attached[index] = true;
+            }
+        }
+        if attached.iter().any(|value| !value) {
+            return false;
         }
         let root = find(&mut parent, 0);
         (1..7).all(|index| find(&mut parent, index) == root)
@@ -447,9 +518,13 @@ impl HudEngineInner {
         input: &ScanFrameInput,
         receipt_locked: bool,
         found: &FieldLocks,
+        chained: bool,
     ) -> GuidanceArrow {
         if receipt_locked {
             return GuidanceArrow::Locked;
+        }
+        if found.locked_count() == 7 && !chained {
+            return GuidanceArrow::Back;
         }
         let width = (input.receipt_right - input.receipt_left).max(0.0);
         let height = (input.receipt_bottom - input.receipt_top).max(0.0);
@@ -537,27 +612,55 @@ fn field_values(partial: &PartialReceipt) -> [Option<String>; 7] {
 }
 
 fn leader(book: &FieldBook) -> Option<(String, u32)> {
-    book.candidates
-        .iter()
-        .max_by_key(|(_, candidate)| candidate.votes)
-        .map(|(value, candidate)| (value.clone(), candidate.votes))
+    let mut best: Option<(&String, u32)> = None;
+    for (value, candidate) in &book.candidates {
+        match best {
+            None => best = Some((value, candidate.votes)),
+            Some((_, votes)) if candidate.votes > votes => {
+                best = Some((value, candidate.votes));
+            }
+            Some((current, votes)) if candidate.votes == votes && value < current => {
+                best = Some((value, candidate.votes));
+            }
+            _ => {}
+        }
+    }
+    best.map(|(value, votes)| (value.clone(), votes))
 }
 
 fn candidate_leads(book: &FieldBook, value: &str) -> bool {
     let Some(best) = book.candidates.get(value) else {
         return false;
     };
-    let second = book
-        .candidates
-        .iter()
-        .filter(|(other, _)| other.as_str() != value)
-        .map(|(_, candidate)| candidate.votes)
-        .max()
-        .unwrap_or(0);
-    best.votes >= LOCK_VOTES
-        && best.last_vote_ms.saturating_sub(best.first_ms) >= LOCK_SPAN_MS
-        && best.votes >= second.saturating_add(LOCK_LEAD)
+    let mut second = 0;
+    let mut others = 0;
+    let mut tied = false;
+    for (other, candidate) in &book.candidates {
+        if other == value {
+            continue;
+        }
+        others += candidate.votes;
+        if candidate.votes > second {
+            second = candidate.votes;
+            tied = false;
+        }
+        if candidate.votes == best.votes {
+            tied = true;
+        }
+    }
+    if tied || best.votes == second {
+        return false;
+    }
+    let span_ok = best.last_vote_ms.saturating_sub(best.first_ms) >= LOCK_SPAN_MS;
+    if others == 0 {
+        return best.votes >= LOCK_VOTES && span_ok;
+    }
+    let total = best.votes + others;
+    best.votes >= 6
+        && span_ok
+        && best.votes >= second.saturating_add(5)
         && best.votes >= second.saturating_mul(3)
+        && best.votes * 2 > total
 }
 
 fn differs(current: Option<&str>, known: Option<&str>) -> bool {
@@ -599,11 +702,11 @@ fn missing_direction(
     let seen = seen_field_bands(input);
     if missing
         .iter()
-        .any(|field| seen.iter().any(|(seen_field, _)| seen_field == field))
+        .any(|field| seen.iter().any(|seen_field| seen_field == field))
     {
         return Some(GuidanceArrow::HoldSteady);
     }
-    let seen_ranks: Vec<u8> = seen.iter().map(|(field, _)| field_rank(field)).collect();
+    let seen_ranks: Vec<u8> = seen.iter().map(|field| field_rank(field)).collect();
     let missing_below = seen_ranks
         .iter()
         .max()
@@ -665,34 +768,41 @@ fn field_rank(field: &str) -> u8 {
     }
 }
 
-fn seen_field_bands(input: &ScanFrameInput) -> Vec<(&'static str, f32)> {
+fn seen_field_bands(input: &ScanFrameInput) -> Vec<&'static str> {
+    let profile = crate::profile::profile_for(ReceiptProfileId::EmvThermalV1);
     let mut seen = Vec::new();
     for line in &input.ocr_lines {
         let text = line.text.to_ascii_uppercase();
-        let mid = (line.top + line.bottom) * 0.5;
-        if text.contains("DATE") || text.contains("TIME") {
-            seen.push(("date", mid));
+        if contains_label(&text, profile.date_labels)
+            || contains_label(&text, profile.time_labels)
+            || contains_label(&text, profile.datetime_labels)
+        {
+            seen.push("date");
         }
-        if text.contains("TERMINAL") || text.contains("TERM") {
-            seen.push(("terminal", mid));
+        if contains_label(&text, profile.terminal_labels) {
+            seen.push("terminal");
         }
-        if text.contains("UTI") {
-            seen.push(("uti", mid));
+        if contains_label(&text, profile.uti_labels) {
+            seen.push("uti");
         }
-        if text.contains("RRN") {
-            seen.push(("rrn", mid));
+        if contains_label(&text, profile.rrn_labels) {
+            seen.push("rrn");
         }
-        if text.contains("AUTH") {
-            seen.push(("auth", mid));
+        if contains_label(&text, profile.auth_labels) {
+            seen.push("auth");
         }
-        if text.contains("RESPONSE") {
-            seen.push(("response", mid));
+        if contains_label(&text, profile.response_labels) {
+            seen.push("response");
         }
-        if text.contains("TOTAL") || text.contains("PURCHASE") {
-            seen.push(("amount", mid));
+        if contains_label(&text, profile.amount_labels) {
+            seen.push("amount");
         }
     }
     seen
+}
+
+fn contains_label(text: &str, labels: &[&str]) -> bool {
+    labels.iter().any(|label| text.contains(label))
 }
 
 impl Default for HudEngine {

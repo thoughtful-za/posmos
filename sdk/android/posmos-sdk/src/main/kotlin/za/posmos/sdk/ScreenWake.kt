@@ -1,11 +1,25 @@
 package za.posmos.sdk
 
 import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
 import android.view.WindowManager
 
 /** Keeps the screen awake while the scanner is visible. */
 object ScreenWake {
     fun shouldTakeOver(alreadyKeepingAwake: Boolean): Boolean = !alreadyKeepingAwake
+
+    fun findActivity(context: Context): Activity? {
+        var current = context
+        while (current is ContextWrapper) {
+            if (current is Activity) return current
+            current = current.baseContext
+        }
+        return null
+    }
+
+    /** A later begin that finds the flag already set must not forget that we set it. */
+    fun rememberChange(alreadyChanged: Boolean, began: Boolean): Boolean = alreadyChanged || began
 
     fun begin(activity: Activity): Boolean {
         val flags = activity.window.attributes.flags
