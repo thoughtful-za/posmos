@@ -14,7 +14,12 @@ const VOTE_GAP_MS: u64 = 150;
 const AUTO_FRAME_MS: u64 = 200;
 const FOREIGN_FRAMES: u8 = 3;
 const TORCH_ON_BELOW: f32 = 0.32;
-const TORCH_OFF_ABOVE: f32 = 0.44;
+const TORCH_STARTUP_MS: u64 = 800;
+const TORCH_DARK_MS: u64 = 400;
+const TORCH_SETTLE_MS: u64 = 1_500;
+const TORCH_GAP_MS: u64 = 2_000;
+const MORE_LIGHT_HOLD_MS: u64 = 500;
+const MORE_LIGHT_CLEAR_ABOVE: f32 = 0.44;
 const CURL_FLATTEN_ABOVE: f32 = 0.45;
 const MIN_RECEIPT_AREA: f32 = 0.22;
 const CENTER_TOLERANCE: f32 = 0.12;
@@ -102,6 +107,8 @@ pub struct ScanFrameState {
     pub field_locks: FieldLocks,
     pub guidance: GuidanceArrow,
     pub torch_recommended: bool,
+    /// True when the picture stays too dark after the torch has been asked for.
+    pub needs_more_light: bool,
     /// `"Point at till receipt"` until the first field locks; otherwise empty.
     pub prompt: String,
     pub receipt_locked: bool,
@@ -133,6 +140,13 @@ struct HudEngineInner {
     fields: [FieldBook; 7],
     sightings: Vec<[Option<String>; 7]>,
     torch_on: bool,
+    scan_started_ms: Option<u64>,
+    dark_since_ms: Option<u64>,
+    torch_asked_at_ms: Option<u64>,
+    needs_more_light: bool,
+    still_dark_since_ms: Option<u64>,
+    bright_since_ms: Option<u64>,
+    last_frame_ms: Option<u64>,
     shown_percent: u8,
     clock_ms: u64,
     foreign_streak: u8,
@@ -158,12 +172,11 @@ impl HudEngine {
         })
     }
 
+    /// Start a new scan. Torch, more-light and start-up timing are cleared.
     pub fn reset(&self) -> Result<(), PosmosError> {
         let mut inner = self.inner.lock().map_err(|_| PosmosError::Internal)?;
         let profile = inner.profile_id;
-        let torch = inner.torch_on;
         *inner = HudEngineInner::fresh(profile);
-        inner.torch_on = torch;
         Ok(())
     }
 
@@ -183,6 +196,13 @@ impl HudEngineInner {
             fields: std::array::from_fn(|_| FieldBook::default()),
             sightings: Vec::new(),
             torch_on: false,
+            scan_started_ms: None,
+            dark_since_ms: None,
+            torch_asked_at_ms: None,
+            needs_more_light: false,
+            still_dark_since_ms: None,
+            bright_since_ms: None,
+            last_frame_ms: None,
             shown_percent: 0,
             clock_ms: 0,
             foreign_streak: 0,
@@ -195,16 +215,69 @@ impl HudEngineInner {
         }
     }
 
-    fn process(&mut self, input: ScanFrameInput) -> Result<ScanFrameState, PosmosError> {
-        let luminance = input.mean_luminance.clamp(0.0, 1.0);
+    /// The torch ignores camera start-up, then needs sustained darkness.
+    /// Once on, it stays on for the rest of the scan.
+    fn update_torch(&mut self, luminance: f32, now: u64) {
         if self.torch_on {
-            if luminance >= TORCH_OFF_ABOVE {
-                self.torch_on = false;
-            }
-        } else if luminance <= TORCH_ON_BELOW {
-            self.torch_on = true;
+            return;
         }
+        let started = *self.scan_started_ms.get_or_insert(now);
+        if now.saturating_sub(started) < TORCH_STARTUP_MS {
+            self.dark_since_ms = None;
+            return;
+        }
+        if luminance <= TORCH_ON_BELOW {
+            let since = *self.dark_since_ms.get_or_insert(now);
+            if now.saturating_sub(since) >= TORCH_DARK_MS {
+                self.torch_on = true;
+                self.torch_asked_at_ms = Some(now);
+            }
+        } else {
+            self.dark_since_ms = None;
+        }
+    }
 
+    /// After the torch has been asked for, a picture that stays dark means the
+    /// user needs more light. This uses the measured luminance only.
+    fn update_more_light(&mut self, luminance: f32, now: u64, scan_done: bool) {
+        if scan_done || !self.torch_on {
+            self.needs_more_light = false;
+            self.still_dark_since_ms = None;
+            self.bright_since_ms = None;
+            return;
+        }
+        let Some(asked) = self.torch_asked_at_ms else {
+            return;
+        };
+        if now.saturating_sub(asked) < TORCH_SETTLE_MS {
+            self.still_dark_since_ms = None;
+            self.bright_since_ms = None;
+            return;
+        }
+        if self.needs_more_light {
+            if luminance >= MORE_LIGHT_CLEAR_ABOVE {
+                let since = *self.bright_since_ms.get_or_insert(now);
+                if now.saturating_sub(since) >= MORE_LIGHT_HOLD_MS {
+                    self.needs_more_light = false;
+                    self.bright_since_ms = None;
+                    self.still_dark_since_ms = None;
+                }
+            } else {
+                self.bright_since_ms = None;
+            }
+            return;
+        }
+        if luminance <= TORCH_ON_BELOW {
+            let since = *self.still_dark_since_ms.get_or_insert(now);
+            if now.saturating_sub(since) >= MORE_LIGHT_HOLD_MS {
+                self.needs_more_light = true;
+            }
+        } else {
+            self.still_dark_since_ms = None;
+        }
+    }
+
+    fn process(&mut self, input: ScanFrameInput) -> Result<ScanFrameState, PosmosError> {
         let now = if input.captured_at_ms == 0 {
             self.clock_ms = self.clock_ms.saturating_add(AUTO_FRAME_MS);
             self.clock_ms
@@ -212,6 +285,18 @@ impl HudEngineInner {
             self.clock_ms = input.captured_at_ms;
             input.captured_at_ms
         };
+        if let Some(previous) = self.last_frame_ms {
+            if now.saturating_sub(previous) > TORCH_GAP_MS {
+                self.dark_since_ms = None;
+                self.still_dark_since_ms = None;
+                self.bright_since_ms = None;
+                if self.torch_on {
+                    self.torch_asked_at_ms = Some(now);
+                }
+            }
+        }
+        self.last_frame_ms = Some(now);
+        self.update_torch(input.mean_luminance.clamp(0.0, 1.0), now);
 
         let partial = if input.ocr_text.trim().is_empty() {
             PartialReceipt::default()
@@ -232,9 +317,23 @@ impl HudEngineInner {
                 if self.foreign_streak >= FOREIGN_FRAMES {
                     let profile = self.profile_id;
                     let torch = self.torch_on;
+                    let scan_started_ms = self.scan_started_ms;
+                    let dark_since_ms = self.dark_since_ms;
+                    let torch_asked_at_ms = self.torch_asked_at_ms;
+                    let needs_more_light = self.needs_more_light;
+                    let still_dark_since_ms = self.still_dark_since_ms;
+                    let bright_since_ms = self.bright_since_ms;
+                    let last_frame_ms = self.last_frame_ms;
                     let clock = self.clock_ms;
                     *self = Self::fresh(profile);
                     self.torch_on = torch;
+                    self.scan_started_ms = scan_started_ms;
+                    self.dark_since_ms = dark_since_ms;
+                    self.torch_asked_at_ms = torch_asked_at_ms;
+                    self.needs_more_light = needs_more_light;
+                    self.still_dark_since_ms = still_dark_since_ms;
+                    self.bright_since_ms = bright_since_ms;
+                    self.last_frame_ms = last_frame_ms;
                     self.clock_ms = clock;
                     self.record(&values, now);
                 }
@@ -283,6 +382,11 @@ impl HudEngineInner {
             self.shown_percent.min(85)
         };
 
+        self.update_more_light(
+            input.mean_luminance.clamp(0.0, 1.0),
+            now,
+            receipt_locked || found_count == 7,
+        );
         let prompt = if found_count == 0 {
             "Point at till receipt".to_string()
         } else {
@@ -296,6 +400,7 @@ impl HudEngineInner {
             field_locks: found,
             guidance,
             torch_recommended: self.torch_on,
+            needs_more_light: self.needs_more_light,
             prompt,
             receipt_locked,
             parsed_receipt: parsed,

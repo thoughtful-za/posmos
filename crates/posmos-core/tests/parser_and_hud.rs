@@ -167,18 +167,226 @@ fn off_center_receipt_points_directionally() {
     assert_eq!(state.guidance, GuidanceArrow::Left);
 }
 
-#[test]
-fn torch_is_automatic_from_luminance() {
-    let engine = HudEngine::new();
-    let mut dark = frame("");
-    dark.mean_luminance = 0.1;
-    let dark_state = engine.process_frame(dark).unwrap();
-    assert!(dark_state.torch_recommended);
+fn torch_frame(luminance: f32, captured_at_ms: u64) -> ScanFrameInput {
+    let mut input = frame("");
+    input.mean_luminance = luminance;
+    input.captured_at_ms = captured_at_ms;
+    input
+}
 
-    let mut bright = frame("");
-    bright.mean_luminance = 0.8;
-    let bright_state = engine.process_frame(bright).unwrap();
-    assert!(!bright_state.torch_recommended);
+#[test]
+fn torch_ignores_dark_start_up_frames() {
+    let engine = HudEngine::new();
+    for at in [1_000, 1_200, 1_400, 1_600] {
+        let state = engine.process_frame(torch_frame(0.1, at)).unwrap();
+        assert!(!state.torch_recommended);
+    }
+    let state = engine.process_frame(torch_frame(0.8, 1_800)).unwrap();
+    assert!(!state.torch_recommended);
+}
+
+#[test]
+fn torch_turns_on_after_sustained_darkness() {
+    let engine = HudEngine::new();
+    engine.process_frame(torch_frame(0.8, 1_000)).unwrap();
+    assert!(
+        !engine
+            .process_frame(torch_frame(0.1, 1_800))
+            .unwrap()
+            .torch_recommended
+    );
+    assert!(
+        !engine
+            .process_frame(torch_frame(0.1, 2_000))
+            .unwrap()
+            .torch_recommended
+    );
+    assert!(
+        engine
+            .process_frame(torch_frame(0.1, 2_200))
+            .unwrap()
+            .torch_recommended
+    );
+}
+
+#[test]
+fn a_brief_dark_dip_does_not_turn_the_torch_on() {
+    let engine = HudEngine::new();
+    engine.process_frame(torch_frame(0.8, 1_000)).unwrap();
+    engine.process_frame(torch_frame(0.1, 1_800)).unwrap();
+    engine.process_frame(torch_frame(0.1, 2_000)).unwrap();
+    let state = engine.process_frame(torch_frame(0.8, 2_100)).unwrap();
+    assert!(!state.torch_recommended);
+    let state = engine.process_frame(torch_frame(0.1, 2_200)).unwrap();
+    assert!(!state.torch_recommended);
+}
+
+#[test]
+fn torch_stays_on_after_the_picture_gets_bright() {
+    let engine = HudEngine::new();
+    engine.process_frame(torch_frame(0.8, 1_000)).unwrap();
+    engine.process_frame(torch_frame(0.1, 1_800)).unwrap();
+    engine.process_frame(torch_frame(0.1, 2_200)).unwrap();
+    let state = engine.process_frame(torch_frame(0.9, 2_400)).unwrap();
+    assert!(state.torch_recommended);
+}
+
+#[test]
+fn a_public_reset_starts_the_torch_clean() {
+    let engine = HudEngine::new();
+    engine.process_frame(torch_frame(0.8, 1_000)).unwrap();
+    engine.process_frame(torch_frame(0.1, 1_800)).unwrap();
+    engine.process_frame(torch_frame(0.1, 2_200)).unwrap();
+    engine.reset().unwrap();
+    let state = engine.process_frame(torch_frame(0.1, 2_400)).unwrap();
+    assert!(!state.torch_recommended);
+    assert!(!state.needs_more_light);
+}
+
+#[test]
+fn a_new_receipt_inside_the_scan_keeps_the_torch_on() {
+    let engine = HudEngine::new();
+    let first = "\
+EXAMPLE PTY LTD
+05-11-2026 14:07:36
+Terminal: 12345678
+UTI: c7e19a40-5b2d-4f83-a6d1-0e94b7f2583c
+RRN: 09QwEr482913
+Auth Code: 123456
+Response Code: 00
+Total: R 187.50
+";
+    let second = first
+        .replace(
+            "c7e19a40-5b2d-4f83-a6d1-0e94b7f2583c",
+            "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+        )
+        .replace("09QwEr482913", "09QwEr000111");
+    let mut bright = torch_frame(0.8, 1_000);
+    bright.ocr_text = first.to_string();
+    engine.process_frame(bright).unwrap();
+    for at in [1_800, 2_200] {
+        let mut dark = torch_frame(0.1, at);
+        dark.ocr_text = first.to_string();
+        engine.process_frame(dark).unwrap();
+    }
+    let mut state = engine.process_frame(torch_frame(0.1, 2_400)).unwrap();
+    assert!(state.torch_recommended);
+    for at in [2_600, 2_800, 3_000] {
+        let mut next = torch_frame(0.9, at);
+        next.ocr_text = second.clone();
+        state = engine.process_frame(next).unwrap();
+    }
+    assert!(state.torch_recommended);
+}
+
+#[test]
+fn zero_timestamps_use_the_fallback_clock_for_the_torch() {
+    let engine = HudEngine::new();
+    let mut state = engine.process_frame(torch_frame(0.1, 0)).unwrap();
+    for _ in 0..4 {
+        state = engine.process_frame(torch_frame(0.1, 0)).unwrap();
+        assert!(!state.torch_recommended);
+    }
+    // Fallback frames land every 200 ms. Start-up ends at 800 ms, then 400 ms of dark.
+    for _ in 0..3 {
+        state = engine.process_frame(torch_frame(0.1, 0)).unwrap();
+    }
+    assert!(state.torch_recommended);
+    let bright = engine.process_frame(torch_frame(0.9, 0)).unwrap();
+    assert!(bright.torch_recommended);
+}
+
+fn torch_on(engine: &HudEngine) {
+    engine.process_frame(torch_frame(0.8, 1_000)).unwrap();
+    engine.process_frame(torch_frame(0.1, 1_800)).unwrap();
+    let state = engine.process_frame(torch_frame(0.1, 2_200)).unwrap();
+    assert!(state.torch_recommended);
+    assert!(!state.needs_more_light);
+}
+
+#[test]
+fn still_dark_after_the_torch_asks_for_more_light() {
+    let engine = HudEngine::new();
+    torch_on(&engine);
+    engine.process_frame(torch_frame(0.1, 3_700)).unwrap();
+    let state = engine.process_frame(torch_frame(0.1, 4_200)).unwrap();
+    assert!(state.torch_recommended);
+    assert!(state.needs_more_light);
+}
+
+#[test]
+fn a_bright_picture_after_the_torch_does_not_ask_for_more_light() {
+    let engine = HudEngine::new();
+    torch_on(&engine);
+    let state = engine.process_frame(torch_frame(0.8, 4_200)).unwrap();
+    assert!(state.torch_recommended);
+    assert!(!state.needs_more_light);
+}
+
+#[test]
+fn more_light_does_not_flicker_around_the_threshold() {
+    let engine = HudEngine::new();
+    torch_on(&engine);
+    engine.process_frame(torch_frame(0.1, 3_700)).unwrap();
+    engine.process_frame(torch_frame(0.1, 4_200)).unwrap();
+    for (index, luminance) in [0.33, 0.43, 0.36, 0.40].into_iter().enumerate() {
+        let state = engine
+            .process_frame(torch_frame(luminance, 4_400 + index as u64 * 200))
+            .unwrap();
+        assert!(state.needs_more_light);
+    }
+}
+
+#[test]
+fn better_light_clears_the_more_light_message() {
+    let engine = HudEngine::new();
+    torch_on(&engine);
+    engine.process_frame(torch_frame(0.1, 3_700)).unwrap();
+    engine.process_frame(torch_frame(0.1, 4_200)).unwrap();
+    engine.process_frame(torch_frame(0.8, 4_400)).unwrap();
+    let state = engine.process_frame(torch_frame(0.8, 4_900)).unwrap();
+    assert!(!state.needs_more_light);
+    assert!(state.torch_recommended);
+}
+
+#[test]
+fn a_long_gap_does_not_count_as_darkness() {
+    let engine = HudEngine::new();
+    engine.process_frame(torch_frame(0.8, 1_000)).unwrap();
+    engine.process_frame(torch_frame(0.1, 1_800)).unwrap();
+    let state = engine
+        .process_frame(torch_frame(0.1, 1_800 + 300_000))
+        .unwrap();
+    assert!(!state.torch_recommended);
+
+    let engine = HudEngine::new();
+    torch_on(&engine);
+    engine.process_frame(torch_frame(0.1, 3_700)).unwrap();
+    let state = engine
+        .process_frame(torch_frame(0.1, 3_700 + 300_000))
+        .unwrap();
+    assert!(state.torch_recommended);
+    assert!(!state.needs_more_light);
+}
+
+#[test]
+fn frames_one_second_apart_still_turn_the_torch_on() {
+    let engine = HudEngine::new();
+    engine.process_frame(torch_frame(0.8, 1_000)).unwrap();
+    engine.process_frame(torch_frame(0.1, 2_000)).unwrap();
+    let state = engine.process_frame(torch_frame(0.1, 3_000)).unwrap();
+    assert!(state.torch_recommended);
+}
+
+#[test]
+fn a_dark_picture_asks_for_more_light_even_if_the_torch_never_lights() {
+    let engine = HudEngine::new();
+    torch_on(&engine);
+    // The core never sees a hardware torch state. A dark picture is enough.
+    engine.process_frame(torch_frame(0.05, 3_700)).unwrap();
+    let state = engine.process_frame(torch_frame(0.05, 4_200)).unwrap();
+    assert!(state.needs_more_light);
 }
 
 #[test]

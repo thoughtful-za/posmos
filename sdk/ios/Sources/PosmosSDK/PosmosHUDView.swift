@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 struct PosmosHUDView: View {
     let state: ScanFrameState
@@ -10,14 +11,15 @@ struct PosmosHUDView: View {
         ZStack {
             ReceiptCorners(quad: receiptQuad, imageSize: imageSize)
             VStack(spacing: 18) {
-                if !state.prompt.isEmpty {
-                    Text(state.prompt)
+                if let hint = hintText {
+                    Text(hint)
                         .font(.headline)
                         .foregroundStyle(.white)
                         .padding(.horizontal, 16)
                         .padding(.vertical, 8)
                         .background(PosmosTheme.surface.opacity(0.85))
                         .clipShape(Capsule())
+                        .accessibilityAddTraits(.isStaticText)
                 }
 
                 Image(systemName: arrowSymbol)
@@ -59,10 +61,25 @@ struct PosmosHUDView: View {
             }
         }
         .onAppear { pulse = true }
+        .onChange(of: state.needsMoreLight) { needed in
+            if needed {
+                UIAccessibility.post(notification: .announcement, argument: "Move to a brighter place")
+            }
+        }
         .animation(.easeInOut(duration: 0.8).repeatForever(autoreverses: true), value: pulse)
     }
 
     @State private var pulse = false
+
+    private var hintText: String? {
+        if state.needsMoreLight {
+            return "Move to a brighter place"
+        }
+        if state.prompt.isEmpty {
+            return nil
+        }
+        return state.prompt
+    }
 
     private var arrowSymbol: String {
         switch state.guidance {

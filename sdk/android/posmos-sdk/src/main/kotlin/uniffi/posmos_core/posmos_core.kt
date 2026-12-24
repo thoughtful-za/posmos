@@ -1818,6 +1818,11 @@ data class ScanFrameState (
     var `torchRecommended`: kotlin.Boolean
     , 
     /**
+     * True when the picture stays too dark after the torch has been asked for.
+     */
+    var `needsMoreLight`: kotlin.Boolean
+    , 
+    /**
      * `"Point at till receipt"` until the first field locks; otherwise empty.
      */
     var `prompt`: kotlin.String
@@ -1845,6 +1850,7 @@ public object FfiConverterTypeScanFrameState: FfiConverterRustBuffer<ScanFrameSt
             FfiConverterTypeFieldLocks.read(buf),
             FfiConverterTypeGuidanceArrow.read(buf),
             FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
             FfiConverterString.read(buf),
             FfiConverterBoolean.read(buf),
             FfiConverterOptionalTypeParsedReceipt.read(buf),
@@ -1856,6 +1862,7 @@ public object FfiConverterTypeScanFrameState: FfiConverterRustBuffer<ScanFrameSt
             FfiConverterTypeFieldLocks.allocationSize(value.`fieldLocks`) +
             FfiConverterTypeGuidanceArrow.allocationSize(value.`guidance`) +
             FfiConverterBoolean.allocationSize(value.`torchRecommended`) +
+            FfiConverterBoolean.allocationSize(value.`needsMoreLight`) +
             FfiConverterString.allocationSize(value.`prompt`) +
             FfiConverterBoolean.allocationSize(value.`receiptLocked`) +
             FfiConverterOptionalTypeParsedReceipt.allocationSize(value.`parsedReceipt`)
@@ -1866,6 +1873,7 @@ public object FfiConverterTypeScanFrameState: FfiConverterRustBuffer<ScanFrameSt
             FfiConverterTypeFieldLocks.write(value.`fieldLocks`, buf)
             FfiConverterTypeGuidanceArrow.write(value.`guidance`, buf)
             FfiConverterBoolean.write(value.`torchRecommended`, buf)
+            FfiConverterBoolean.write(value.`needsMoreLight`, buf)
             FfiConverterString.write(value.`prompt`, buf)
             FfiConverterBoolean.write(value.`receiptLocked`, buf)
             FfiConverterOptionalTypeParsedReceipt.write(value.`parsedReceipt`, buf)

@@ -87,10 +87,11 @@ The generic EMV thermal profile extracts and validates:
 - lock percentage `0..100`
 - seven field-lock dots
 - guidance: `Up`, `Down`, `Left`, `Right`, `Flatten`, `Closer`, `HoldSteady`, `Locked`
-- automatic torch recommendation from mean luminance (no manual torch control)
+- automatic torch: ignored for the first 800 ms, then on after 400 ms of luminance at or below 0.32, and left on until the scan ends (no manual torch control). A gap over 2 s between frames restarts the darkness count. `HudEngine::reset()` starts a new scan with the torch off.
+- `needs_more_light`: after the torch has been asked for and 1.5 s have passed, true when luminance stays at or below 0.32 for 500 ms. It clears after luminance stays at or above 0.44 for 500 ms. It is false once all seven fields are found or the scan ends. Apps that draw their own camera view should show **Move to a brighter place** while this is true.
 
 At 0% the HUD shows **Point at till receipt** above the directional arrow.
-The prompt disappears as soon as the first field locks.
+The prompt disappears as soon as the first field locks. While more light is needed, **Move to a brighter place** replaces that prompt.
 
 ## SDK integration
 
