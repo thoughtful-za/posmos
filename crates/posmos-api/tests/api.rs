@@ -525,6 +525,184 @@ async fn tenth_check_miss_blocks_and_success_does_not_reset() {
 }
 
 #[tokio::test]
+async fn misread_uti_repeat_returns_original_payment_id() {
+    let (_b, api) = state();
+    let first = api.handle(signed("POST", "/v1/scans", &scan_body())).await;
+    let created: Value = serde_json::from_slice(&first.body).unwrap();
+    let original = created["payment_id"].as_str().unwrap().to_string();
+    let receipt = parse_receipt(&synthetic_receipt()).unwrap();
+    let mut misread = receipt.clone();
+    misread.uti = "12345678-9012-4aaa-8000-000000000007".into();
+    misread.dedup_key = posmos_core::compute_dedup_key(&misread);
+    let body = serde_json::to_vec(&serde_json::json!({
+        "date_time": misread.date_time,
+        "terminal_id": misread.terminal_id,
+        "uti": misread.uti,
+        "rrn": misread.rrn,
+        "auth_code": misread.auth_code,
+        "response_code": misread.response_code,
+        "total_amount_cents": misread.total_amount_cents,
+        "masked_pan_last4": misread.masked_pan_last4,
+        "tsn": misread.tsn,
+        "dedup_key": misread.dedup_key,
+        "profile_id": misread.profile_id,
+    }))
+    .unwrap();
+    let second = api.handle(signed("POST", "/v1/scans", &body)).await;
+    let again: Value = serde_json::from_slice(&second.body).unwrap();
+    assert_eq!(again["outcome"], "Duplicate");
+    assert_eq!(again["payment_id"], original);
+}
+
+fn receipt_body(rrn: &str) -> (Vec<u8>, String) {
+    let text = synthetic_receipt().replace("123456789012", rrn);
+    let receipt = parse_receipt(&text).unwrap();
+    let body = serde_json::to_vec(&serde_json::json!({
+        "date_time": receipt.date_time,
+        "terminal_id": receipt.terminal_id,
+        "uti": receipt.uti,
+        "rrn": receipt.rrn,
+        "auth_code": receipt.auth_code,
+        "response_code": receipt.response_code,
+        "total_amount_cents": receipt.total_amount_cents,
+        "masked_pan_last4": receipt.masked_pan_last4,
+        "tsn": receipt.tsn,
+        "dedup_key": receipt.dedup_key,
+        "profile_id": receipt.profile_id,
+    }))
+    .unwrap();
+    (body, receipt.dedup_key)
+}
+
+#[tokio::test]
+async fn scan_response_includes_duplicate_of_for_same_vendor() {
+    let (backend, api) = state();
+    let first = api.handle(signed("POST", "/v1/scans", &scan_body())).await;
+    let created: Value = serde_json::from_slice(&first.body).unwrap();
+    let original = created["payment_id"].as_str().unwrap().to_string();
+    let (body, dedup) = receipt_body("123456789013");
+    let receipt =
+        parse_receipt(&synthetic_receipt().replace("123456789012", "123456789013")).unwrap();
+    let mut dup = backend.stored_scan_by_id(&original).unwrap();
+    dup.dedup_key = dedup;
+    dup.internal_id = "bbbbbbbb-bbbb-4ccc-8ddd-eeeeeeeeeeee".into();
+    dup.rrn = receipt.rrn;
+    dup.check_status = posmos_api::models::CheckStatus::Failed;
+    dup.failure_reason = Some("duplicate".into());
+    dup.duplicate_of = Some(original.clone());
+    dup.event_seq = 2;
+    backend.insert_legacy_scan(dup);
+    let again = api.handle(signed("POST", "/v1/scans", &body)).await;
+    let v: Value = serde_json::from_slice(&again.body).unwrap();
+    assert_eq!(v["payment_id"], "bbbbbbbb-bbbb-4ccc-8ddd-eeeeeeeeeeee");
+    assert_eq!(v["duplicate_of"], original);
+    assert_eq!(v["failure_reason"], "duplicate");
+}
+
+#[tokio::test]
+async fn other_vendor_scan_omits_duplicate_of() {
+    let mut backend = demo_backend();
+    backend.vendor_keys.insert(
+        "vendor-demo-b".into(),
+        vec![posmos_api::models::VendorKey {
+            vendor_id: "vendor-demo-b".into(),
+            key_id: "key-b".into(),
+            token_sha256_hex: posmos_api::auth::sha256_hex("vendor-b-token"),
+            hmac_secret: "vendor-b-hmac-not-for-prod".into(),
+            enabled: true,
+        }],
+    );
+    backend.vendors.insert(
+        "vendor-demo-b".into(),
+        posmos_api::models::VendorRecord {
+            vendor_id: "vendor-demo-b".into(),
+            display_name: "Demo Vendor B".into(),
+            enabled: true,
+            max_receipt_age_hours: None,
+            callback_url: None,
+            callback_secret: None,
+            callback_statuses: vec![],
+        },
+    );
+    backend.terminals.insert(
+        "TERM-DEMO-002".into(),
+        posmos_api::models::TerminalRecord {
+            terminal_id: "TERM-DEMO-002".into(),
+            enabled: true,
+            vendor_id: Some("vendor-demo-b".into()),
+            currency: "XXX".into(),
+        },
+    );
+    let backend = Arc::new(backend);
+    let api = ApiState {
+        config: backend.clone(),
+        scans: backend.clone(),
+        faults: backend.clone(),
+        media: backend.clone(),
+        queue: backend.clone(),
+        deliveries: backend.clone(),
+        limits: backend.clone(),
+        settlements: backend.clone(),
+    };
+    let first = api.handle(signed("POST", "/v1/scans", &scan_body())).await;
+    let original = serde_json::from_slice::<Value>(&first.body).unwrap()["payment_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let text = synthetic_receipt()
+        .replace("TERM-DEMO-001", "TERM-DEMO-002")
+        .replace("123456789012", "123456789013");
+    let receipt = parse_receipt(&text).unwrap();
+    let mut dup = backend.stored_scan_by_id(&original).unwrap();
+    dup.dedup_key = receipt.dedup_key.clone();
+    dup.internal_id = "cccccccc-bbbb-4ccc-8ddd-eeeeeeeeeeee".into();
+    dup.terminal_id = receipt.terminal_id.clone();
+    dup.rrn = receipt.rrn.clone();
+    dup.vendor_id = Some("vendor-demo-b".into());
+    dup.check_status = posmos_api::models::CheckStatus::Failed;
+    dup.failure_reason = Some("duplicate".into());
+    dup.duplicate_of = Some(original);
+    backend.insert_legacy_scan(dup);
+    let body = serde_json::to_vec(&serde_json::json!({
+        "date_time": receipt.date_time,
+        "terminal_id": receipt.terminal_id,
+        "uti": receipt.uti,
+        "rrn": receipt.rrn,
+        "auth_code": receipt.auth_code,
+        "response_code": receipt.response_code,
+        "total_amount_cents": receipt.total_amount_cents,
+        "dedup_key": receipt.dedup_key,
+        "profile_id": receipt.profile_id,
+    }))
+    .unwrap();
+    let ts = chrono::Utc::now().timestamp().to_string();
+    let sig = sign_request(
+        "vendor-b-hmac-not-for-prod",
+        &ts,
+        "POST",
+        "/v1/scans",
+        &body,
+    );
+    let mut headers = HashMap::new();
+    headers.insert("authorization".into(), "Bearer vendor-b-token".into());
+    headers.insert("x-posmos-timestamp".into(), ts);
+    headers.insert("x-posmos-signature".into(), sig);
+    let resp = api
+        .handle(ApiRequest {
+            method: "POST".into(),
+            path: "/v1/scans".into(),
+            headers,
+            body,
+            now_unix: chrono::Utc::now().timestamp(),
+            source_ip: None,
+        })
+        .await;
+    let v: Value = serde_json::from_slice(&resp.body).unwrap();
+    assert_eq!(v["outcome"], "Duplicate");
+    assert!(v.get("duplicate_of").is_none());
+}
+
+#[tokio::test]
 async fn vendor_key_cannot_submit_another_vendors_terminal() {
     let mut backend = demo_backend();
     backend.vendor_keys.insert(
