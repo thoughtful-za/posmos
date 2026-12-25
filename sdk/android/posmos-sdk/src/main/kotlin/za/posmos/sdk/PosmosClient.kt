@@ -104,6 +104,8 @@ data class ScanSubmitResponse(
     val outcome: String,
     val internalId: String?,
     val videoUpload: PosmosPresignedPut?,
+    val paymentId: String? = null,
+    val reason: String? = null,
 )
 
 internal fun parseScanSubmitResponse(json: JSONObject): ScanSubmitResponse {
@@ -112,10 +114,14 @@ internal fun parseScanSubmitResponse(json: JSONObject): ScanSubmitResponse {
         null, JSONObject.NULL -> null
         else -> rawId.toString().ifBlank { null }
     }
+    val paymentId = json.optString("payment_id").ifBlank { null }
+    val reason = json.optString("reason").ifBlank { null }
     return ScanSubmitResponse(
         outcome = json.getString("outcome"),
-        internalId = internalId,
+        internalId = internalId ?: paymentId,
         videoUpload = json.optJSONObject("video_upload")?.toTicket(),
+        paymentId = paymentId ?: internalId,
+        reason = reason,
     )
 }
 

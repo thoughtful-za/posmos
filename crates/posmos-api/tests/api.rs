@@ -28,9 +28,20 @@ APPROVED
     .to_string()
 }
 
+#[allow(clippy::type_complexity)]
 fn state() -> (
     Arc<MemoryBackend>,
-    ApiState<MemoryBackend, MemoryBackend, MemoryBackend, MemoryBackend, MemoryBackend>,
+    ApiState<
+        MemoryBackend,
+        MemoryBackend,
+        MemoryBackend,
+        MemoryBackend,
+        MemoryBackend,
+        MemoryBackend,
+        MemoryBackend,
+        MemoryBackend,
+        MemoryBackend,
+    >,
 ) {
     let mut backend = MemoryBackend::demo();
     // The fixture receipt is fixed, so the age window must not depend on today.
@@ -42,6 +53,10 @@ fn state() -> (
         faults: backend.clone(),
         media: backend.clone(),
         queue: backend.clone(),
+        deliveries: backend.clone(),
+        limits: backend.clone(),
+        settlements: backend.clone(),
+        atomic: backend.clone(),
     };
     (backend, api)
 }
@@ -59,6 +74,7 @@ fn signed(method: &str, path: &str, body: &[u8]) -> ApiRequest {
         headers,
         body: body.to_vec(),
         now_unix: chrono::Utc::now().timestamp(),
+        source_ip: Some("203.0.113.10".into()),
     }
 }
 
@@ -92,6 +108,7 @@ async fn rejects_missing_auth() {
             headers: HashMap::new(),
             body: vec![],
             now_unix: chrono::Utc::now().timestamp(),
+            source_ip: Some("203.0.113.10".into()),
         })
         .await;
     assert_eq!(resp.status, 401);
@@ -122,6 +139,9 @@ async fn scan_done_then_duplicate() {
     let v: Value = serde_json::from_slice(&first.body).unwrap();
     assert_eq!(v["outcome"], "Done");
     assert!(v["internal_id"].as_str().unwrap().len() > 8);
+    assert_eq!(v["payment_id"], v["internal_id"]);
+    assert_eq!(v["payment_status"], "loaded");
+    assert!(v["confirmed_at"].is_null());
     assert!(v["video_upload"]["url"]
         .as_str()
         .unwrap()
@@ -212,9 +232,20 @@ fn demo_backend() -> MemoryBackend {
     backend
 }
 
+#[allow(clippy::type_complexity)]
 fn open_state() -> (
     Arc<MemoryBackend>,
-    ApiState<MemoryBackend, MemoryBackend, MemoryBackend, MemoryBackend, MemoryBackend>,
+    ApiState<
+        MemoryBackend,
+        MemoryBackend,
+        MemoryBackend,
+        MemoryBackend,
+        MemoryBackend,
+        MemoryBackend,
+        MemoryBackend,
+        MemoryBackend,
+        MemoryBackend,
+    >,
 ) {
     let mut backend = demo_backend();
     backend.flags.allow_unknown_terminals = true;
@@ -225,6 +256,10 @@ fn open_state() -> (
         faults: backend.clone(),
         media: backend.clone(),
         queue: backend.clone(),
+        deliveries: backend.clone(),
+        limits: backend.clone(),
+        settlements: backend.clone(),
+        atomic: backend.clone(),
     };
     (backend, api)
 }
@@ -295,6 +330,10 @@ async fn disabled_terminal_rejected_even_when_flag_enabled() {
         faults: backend.clone(),
         media: backend.clone(),
         queue: backend.clone(),
+        deliveries: backend.clone(),
+        limits: backend.clone(),
+        settlements: backend.clone(),
+        atomic: backend.clone(),
     };
     let body = scan_body();
     let resp = api.handle(signed("POST", "/v1/scans", &body)).await;
@@ -304,12 +343,14 @@ async fn disabled_terminal_rejected_even_when_flag_enabled() {
 
 #[tokio::test]
 async fn known_terminal_without_webhook_is_stored_without_callback() {
-    let mut backend = demo_backend();
+    let backend = demo_backend();
     backend
-        .terminals
-        .get_mut("TERM-DEMO-001")
+        .vendors
+        .lock()
         .unwrap()
-        .webhook_url = String::new();
+        .get_mut("vendor-demo-a")
+        .unwrap()
+        .callback_url = None;
     let backend = Arc::new(backend);
     let api = ApiState {
         config: backend.clone(),
@@ -317,6 +358,10 @@ async fn known_terminal_without_webhook_is_stored_without_callback() {
         faults: backend.clone(),
         media: backend.clone(),
         queue: backend.clone(),
+        deliveries: backend.clone(),
+        limits: backend.clone(),
+        settlements: backend.clone(),
+        atomic: backend.clone(),
     };
     let body = scan_body();
     let resp = api.handle(signed("POST", "/v1/scans", &body)).await;
@@ -407,4 +452,858 @@ async fn fixed_receipt_hash_with_a_long_digit_run_is_accepted() {
     );
     let resp = api.handle(signed("POST", "/v1/scans", &body)).await;
     assert_eq!(resp.status, 200);
+}
+
+fn check_req(path: &str, ip: &str) -> ApiRequest {
+    ApiRequest {
+        method: "GET".into(),
+        path: path.into(),
+        headers: HashMap::new(),
+        body: vec![],
+        now_unix: 1_800_000_000,
+        source_ip: Some(ip.into()),
+    }
+}
+
+#[tokio::test]
+async fn check_returns_allow_listed_fields_only() {
+    let (_b, api) = state();
+    let scan = api.handle(signed("POST", "/v1/scans", &scan_body())).await;
+    let created: Value = serde_json::from_slice(&scan.body).unwrap();
+    let id = created["payment_id"].as_str().unwrap();
+    let resp = api
+        .handle(check_req(&format!("/check/{id}"), "203.0.113.10"))
+        .await;
+    assert_eq!(resp.status, 200);
+    let v: Value = serde_json::from_slice(&resp.body).unwrap();
+    let mut keys: Vec<_> = v.as_object().unwrap().keys().cloned().collect();
+    keys.sort();
+    assert_eq!(
+        keys,
+        vec![
+            "amount",
+            "confirmed_at",
+            "currency",
+            "delivery",
+            "event_seq",
+            "paid_at",
+            "payment_id",
+            "scanned_at",
+            "status",
+            "terminal_id"
+        ]
+    );
+    assert_eq!(v["status"], "loaded");
+    assert_eq!(v["amount"], "125.50");
+    assert!(v.get("internal_id").is_none());
+    assert!(v.get("rrn").is_none());
+    assert!(v.get("settled_amount_cents").is_none());
+    assert!(v.get("duplicate_of").is_none());
+    assert!(resp.headers.iter().any(|(k, _)| k == "x-robots-tag"));
+}
+
+#[tokio::test]
+async fn tenth_check_miss_blocks_and_success_does_not_reset() {
+    let (_b, api) = state();
+    let scan = api.handle(signed("POST", "/v1/scans", &scan_body())).await;
+    let created: Value = serde_json::from_slice(&scan.body).unwrap();
+    let id = created["payment_id"].as_str().unwrap().to_string();
+    for i in 0..9 {
+        let path = if i % 2 == 0 {
+            "/check/not-a-uuid".to_string()
+        } else {
+            "/check/aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee".to_string()
+        };
+        let resp = api.handle(check_req(&path, "198.51.100.20")).await;
+        assert_eq!(resp.status, 404, "miss {i}");
+    }
+    let ok = api
+        .handle(check_req(&format!("/check/{id}"), "198.51.100.20"))
+        .await;
+    assert_eq!(ok.status, 200);
+    let tenth = api
+        .handle(check_req("/check/not-a-uuid", "198.51.100.20"))
+        .await;
+    assert_eq!(tenth.status, 404);
+    let blocked = api
+        .handle(check_req(&format!("/check/{id}"), "198.51.100.20"))
+        .await;
+    assert_eq!(blocked.status, 429);
+    assert!(blocked.headers.iter().any(|(k, _)| k == "retry-after"));
+}
+
+#[tokio::test]
+async fn misread_uti_repeat_returns_original_payment_id() {
+    let (_b, api) = state();
+    let first = api.handle(signed("POST", "/v1/scans", &scan_body())).await;
+    let created: Value = serde_json::from_slice(&first.body).unwrap();
+    let original = created["payment_id"].as_str().unwrap().to_string();
+    let receipt = parse_receipt(&synthetic_receipt()).unwrap();
+    let mut misread = receipt.clone();
+    misread.uti = "12345678-9012-4aaa-8000-000000000007".into();
+    misread.dedup_key = posmos_core::compute_dedup_key(&misread);
+    let body = serde_json::to_vec(&serde_json::json!({
+        "date_time": misread.date_time,
+        "terminal_id": misread.terminal_id,
+        "uti": misread.uti,
+        "rrn": misread.rrn,
+        "auth_code": misread.auth_code,
+        "response_code": misread.response_code,
+        "total_amount_cents": misread.total_amount_cents,
+        "masked_pan_last4": misread.masked_pan_last4,
+        "tsn": misread.tsn,
+        "dedup_key": misread.dedup_key,
+        "profile_id": misread.profile_id,
+    }))
+    .unwrap();
+    let second = api.handle(signed("POST", "/v1/scans", &body)).await;
+    let again: Value = serde_json::from_slice(&second.body).unwrap();
+    assert_eq!(again["outcome"], "Duplicate");
+    assert_eq!(again["payment_id"], original);
+}
+
+fn receipt_body(rrn: &str) -> (Vec<u8>, String) {
+    let text = synthetic_receipt().replace("123456789012", rrn);
+    let receipt = parse_receipt(&text).unwrap();
+    let body = serde_json::to_vec(&serde_json::json!({
+        "date_time": receipt.date_time,
+        "terminal_id": receipt.terminal_id,
+        "uti": receipt.uti,
+        "rrn": receipt.rrn,
+        "auth_code": receipt.auth_code,
+        "response_code": receipt.response_code,
+        "total_amount_cents": receipt.total_amount_cents,
+        "masked_pan_last4": receipt.masked_pan_last4,
+        "tsn": receipt.tsn,
+        "dedup_key": receipt.dedup_key,
+        "profile_id": receipt.profile_id,
+    }))
+    .unwrap();
+    (body, receipt.dedup_key)
+}
+
+#[tokio::test]
+async fn scan_response_includes_duplicate_of_for_same_vendor() {
+    let (backend, api) = state();
+    let first = api.handle(signed("POST", "/v1/scans", &scan_body())).await;
+    let created: Value = serde_json::from_slice(&first.body).unwrap();
+    let original = created["payment_id"].as_str().unwrap().to_string();
+    let (body, dedup) = receipt_body("123456789013");
+    let receipt =
+        parse_receipt(&synthetic_receipt().replace("123456789012", "123456789013")).unwrap();
+    let mut dup = backend.stored_scan_by_id(&original).unwrap();
+    dup.dedup_key = dedup;
+    dup.internal_id = "bbbbbbbb-bbbb-4ccc-8ddd-eeeeeeeeeeee".into();
+    dup.rrn = receipt.rrn;
+    dup.check_status = posmos_api::models::CheckStatus::Failed;
+    dup.failure_reason = Some("duplicate".into());
+    dup.duplicate_of = Some(original.clone());
+    dup.event_seq = 2;
+    backend.insert_legacy_scan(dup);
+    let again = api.handle(signed("POST", "/v1/scans", &body)).await;
+    let v: Value = serde_json::from_slice(&again.body).unwrap();
+    assert_eq!(v["payment_id"], "bbbbbbbb-bbbb-4ccc-8ddd-eeeeeeeeeeee");
+    assert_eq!(v["duplicate_of"], original);
+    assert_eq!(v["failure_reason"], "duplicate");
+}
+
+#[tokio::test]
+async fn other_vendor_scan_omits_duplicate_of() {
+    let mut backend = demo_backend();
+    backend.vendor_keys.insert(
+        "vendor-demo-b".into(),
+        vec![posmos_api::models::VendorKey {
+            vendor_id: "vendor-demo-b".into(),
+            key_id: "key-b".into(),
+            token_sha256_hex: posmos_api::auth::sha256_hex("vendor-b-token"),
+            hmac_secret: "vendor-b-hmac-not-for-prod".into(),
+            enabled: true,
+        }],
+    );
+    backend.vendors.lock().unwrap().insert(
+        "vendor-demo-b".into(),
+        posmos_api::models::VendorRecord {
+            vendor_id: "vendor-demo-b".into(),
+            display_name: "Demo Vendor B".into(),
+            enabled: true,
+            max_receipt_age_hours: None,
+            callback_url: None,
+            callback_secret: None,
+            callback_statuses: vec![],
+        },
+    );
+    backend.terminals.insert(
+        "TERM-DEMO-002".into(),
+        posmos_api::models::TerminalRecord {
+            terminal_id: "TERM-DEMO-002".into(),
+            enabled: true,
+            vendor_id: Some("vendor-demo-b".into()),
+            currency: "XXX".into(),
+        },
+    );
+    let backend = Arc::new(backend);
+    let api = ApiState {
+        config: backend.clone(),
+        scans: backend.clone(),
+        faults: backend.clone(),
+        media: backend.clone(),
+        queue: backend.clone(),
+        deliveries: backend.clone(),
+        limits: backend.clone(),
+        settlements: backend.clone(),
+        atomic: backend.clone(),
+    };
+    let first = api.handle(signed("POST", "/v1/scans", &scan_body())).await;
+    let original = serde_json::from_slice::<Value>(&first.body).unwrap()["payment_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let text = synthetic_receipt()
+        .replace("TERM-DEMO-001", "TERM-DEMO-002")
+        .replace("123456789012", "123456789013");
+    let receipt = parse_receipt(&text).unwrap();
+    let mut dup = backend.stored_scan_by_id(&original).unwrap();
+    dup.dedup_key = receipt.dedup_key.clone();
+    dup.internal_id = "cccccccc-bbbb-4ccc-8ddd-eeeeeeeeeeee".into();
+    dup.terminal_id = receipt.terminal_id.clone();
+    dup.rrn = receipt.rrn.clone();
+    dup.vendor_id = Some("vendor-demo-b".into());
+    dup.check_status = posmos_api::models::CheckStatus::Failed;
+    dup.failure_reason = Some("duplicate".into());
+    dup.duplicate_of = Some(original);
+    backend.insert_legacy_scan(dup);
+    let body = serde_json::to_vec(&serde_json::json!({
+        "date_time": receipt.date_time,
+        "terminal_id": receipt.terminal_id,
+        "uti": receipt.uti,
+        "rrn": receipt.rrn,
+        "auth_code": receipt.auth_code,
+        "response_code": receipt.response_code,
+        "total_amount_cents": receipt.total_amount_cents,
+        "dedup_key": receipt.dedup_key,
+        "profile_id": receipt.profile_id,
+    }))
+    .unwrap();
+    let ts = chrono::Utc::now().timestamp().to_string();
+    let sig = sign_request(
+        "vendor-b-hmac-not-for-prod",
+        &ts,
+        "POST",
+        "/v1/scans",
+        &body,
+    );
+    let mut headers = HashMap::new();
+    headers.insert("authorization".into(), "Bearer vendor-b-token".into());
+    headers.insert("x-posmos-timestamp".into(), ts);
+    headers.insert("x-posmos-signature".into(), sig);
+    let resp = api
+        .handle(ApiRequest {
+            method: "POST".into(),
+            path: "/v1/scans".into(),
+            headers,
+            body,
+            now_unix: chrono::Utc::now().timestamp(),
+            source_ip: None,
+        })
+        .await;
+    let v: Value = serde_json::from_slice(&resp.body).unwrap();
+    assert_eq!(v["outcome"], "Duplicate");
+    assert!(v.get("duplicate_of").is_none());
+}
+
+#[tokio::test]
+async fn vendor_key_cannot_submit_another_vendors_terminal() {
+    let mut backend = demo_backend();
+    backend.vendor_keys.insert(
+        "vendor-demo-a".into(),
+        vec![posmos_api::models::VendorKey {
+            vendor_id: "vendor-demo-a".into(),
+            key_id: "key-1".into(),
+            token_sha256_hex: posmos_api::auth::sha256_hex("vendor-a-token"),
+            hmac_secret: "vendor-a-hmac-not-for-prod".into(),
+            enabled: true,
+        }],
+    );
+    backend.vendors.lock().unwrap().insert(
+        "vendor-demo-b".into(),
+        posmos_api::models::VendorRecord {
+            vendor_id: "vendor-demo-b".into(),
+            display_name: "Demo Vendor B".into(),
+            enabled: true,
+            max_receipt_age_hours: None,
+            callback_url: None,
+            callback_secret: None,
+            callback_statuses: vec![],
+        },
+    );
+    backend.terminals.insert(
+        "TERM-DEMO-002".into(),
+        posmos_api::models::TerminalRecord {
+            terminal_id: "TERM-DEMO-002".into(),
+            enabled: true,
+            vendor_id: Some("vendor-demo-b".into()),
+            currency: "XXX".into(),
+        },
+    );
+    let backend = Arc::new(backend);
+    let api = ApiState {
+        config: backend.clone(),
+        scans: backend.clone(),
+        faults: backend.clone(),
+        media: backend.clone(),
+        queue: backend.clone(),
+        deliveries: backend.clone(),
+        limits: backend.clone(),
+        settlements: backend.clone(),
+        atomic: backend.clone(),
+    };
+    let body = unknown_terminal_body("TERM-DEMO-002");
+    let ts = chrono::Utc::now().timestamp().to_string();
+    let sig = sign_request(
+        "vendor-a-hmac-not-for-prod",
+        &ts,
+        "POST",
+        "/v1/scans",
+        &body,
+    );
+    let mut headers = HashMap::new();
+    headers.insert("authorization".into(), "Bearer vendor-a-token".into());
+    headers.insert("x-posmos-timestamp".into(), ts);
+    headers.insert("x-posmos-signature".into(), sig);
+    let resp = api
+        .handle(ApiRequest {
+            method: "POST".into(),
+            path: "/v1/scans".into(),
+            headers,
+            body,
+            now_unix: chrono::Utc::now().timestamp(),
+            source_ip: None,
+        })
+        .await;
+    let v: Value = serde_json::from_slice(&resp.body).unwrap();
+    assert_eq!(v["outcome"], "Rejected");
+    assert_eq!(v["reason"], "terminal_not_allowed");
+    assert!(v["payment_id"].is_null());
+    assert_eq!(backend.scan_count(), 0);
+}
+
+#[tokio::test]
+async fn queue_failure_keeps_pending_delivery() {
+    let (backend, api) = state();
+    *backend.fail_enqueue.lock().unwrap() = true;
+    let body = scan_body();
+    let payload: Value = serde_json::from_slice(&body).unwrap();
+    let dedup = payload["dedup_key"].as_str().unwrap().to_string();
+    let resp = api.handle(signed("POST", "/v1/scans", &body)).await;
+    let v: Value = serde_json::from_slice(&resp.body).unwrap();
+    assert_eq!(v["outcome"], "Done");
+    let stored = backend.stored_scan(&dedup).unwrap();
+    let delivery = backend
+        .delivery(&stored.internal_id, "callback", "loaded#-#1")
+        .expect("pending delivery stored");
+    assert_eq!(delivery.state, posmos_api::models::DeliveryState::Pending);
+    *backend.fail_enqueue.lock().unwrap() = false;
+    let second = api.handle(signed("POST", "/v1/scans", &body)).await;
+    let v2: Value = serde_json::from_slice(&second.body).unwrap();
+    assert_eq!(v2["outcome"], "Duplicate");
+    assert!(backend.callback_count() >= 1);
+}
+
+fn vendor_key(
+    vendor_id: &str,
+    key_id: &str,
+    token: &str,
+    hmac: &str,
+    enabled: bool,
+) -> posmos_api::models::VendorKey {
+    posmos_api::models::VendorKey {
+        vendor_id: vendor_id.into(),
+        key_id: key_id.into(),
+        token_sha256_hex: posmos_api::auth::sha256_hex(token),
+        hmac_secret: hmac.into(),
+        enabled,
+    }
+}
+
+fn signed_as(token: &str, hmac: &str, method: &str, path: &str, body: &[u8]) -> ApiRequest {
+    let ts = chrono::Utc::now().timestamp().to_string();
+    let sig = sign_request(hmac, &ts, method, path, body);
+    let mut headers = HashMap::new();
+    headers.insert("authorization".into(), format!("Bearer {token}"));
+    headers.insert("x-posmos-timestamp".into(), ts);
+    headers.insert("x-posmos-signature".into(), sig);
+    ApiRequest {
+        method: method.into(),
+        path: path.into(),
+        headers,
+        body: body.to_vec(),
+        now_unix: chrono::Utc::now().timestamp(),
+        source_ip: Some("203.0.113.10".into()),
+    }
+}
+
+fn api_for(
+    backend: Arc<MemoryBackend>,
+) -> ApiState<
+    MemoryBackend,
+    MemoryBackend,
+    MemoryBackend,
+    MemoryBackend,
+    MemoryBackend,
+    MemoryBackend,
+    MemoryBackend,
+    MemoryBackend,
+    MemoryBackend,
+> {
+    ApiState {
+        config: backend.clone(),
+        scans: backend.clone(),
+        faults: backend.clone(),
+        media: backend.clone(),
+        queue: backend.clone(),
+        deliveries: backend.clone(),
+        limits: backend.clone(),
+        settlements: backend.clone(),
+        atomic: backend,
+    }
+}
+
+#[tokio::test]
+async fn two_vendor_keys_work_and_a_disabled_key_does_not() {
+    let mut backend = demo_backend();
+    backend.vendor_keys.insert(
+        "vendor-demo-a".into(),
+        vec![
+            vendor_key(
+                "vendor-demo-a",
+                "key-1",
+                "vendor-a-token-1",
+                "vendor-a-hmac-1",
+                true,
+            ),
+            vendor_key(
+                "vendor-demo-a",
+                "key-2",
+                "vendor-a-token-2",
+                "vendor-a-hmac-2",
+                true,
+            ),
+        ],
+    );
+    let backend = Arc::new(backend);
+    let api = api_for(backend.clone());
+    let first = api
+        .handle(signed_as(
+            "vendor-a-token-1",
+            "vendor-a-hmac-1",
+            "POST",
+            "/v1/scans",
+            &scan_body(),
+        ))
+        .await;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&first.body).unwrap()["outcome"],
+        "Done"
+    );
+    let second = api
+        .handle(signed_as(
+            "vendor-a-token-2",
+            "vendor-a-hmac-2",
+            "GET",
+            "/v1/config",
+            b"",
+        ))
+        .await;
+    assert_eq!(second.status, 200);
+    let mut disabled = demo_backend();
+    disabled.vendor_keys.insert(
+        "vendor-demo-a".into(),
+        vec![vendor_key(
+            "vendor-demo-a",
+            "key-1",
+            "vendor-a-token-1",
+            "vendor-a-hmac-1",
+            false,
+        )],
+    );
+    let disabled = Arc::new(disabled);
+    let api = api_for(disabled);
+    let denied = api
+        .handle(signed_as(
+            "vendor-a-token-1",
+            "vendor-a-hmac-1",
+            "GET",
+            "/v1/config",
+            b"",
+        ))
+        .await;
+    assert_eq!(denied.status, 401);
+}
+
+#[tokio::test]
+async fn disabled_vendor_cannot_submit_and_open_client_saves_only() {
+    let mut backend = demo_backend();
+    backend
+        .vendors
+        .lock()
+        .unwrap()
+        .get_mut("vendor-demo-a")
+        .unwrap()
+        .enabled = false;
+    backend.vendor_keys.insert(
+        "vendor-demo-a".into(),
+        vec![vendor_key(
+            "vendor-demo-a",
+            "key-1",
+            "vendor-a-token-1",
+            "vendor-a-hmac-1",
+            true,
+        )],
+    );
+    let backend = Arc::new(backend);
+    let api = api_for(backend.clone());
+    let denied = api
+        .handle(signed_as(
+            "vendor-a-token-1",
+            "vendor-a-hmac-1",
+            "POST",
+            "/v1/scans",
+            &scan_body(),
+        ))
+        .await;
+    assert_eq!(denied.status, 401);
+    assert_eq!(backend.scan_count(), 0);
+
+    let saved = api.handle(signed("POST", "/v1/scans", &scan_body())).await;
+    let v: Value = serde_json::from_slice(&saved.body).unwrap();
+    assert_eq!(v["outcome"], "Done");
+    assert_eq!(backend.callback_count(), 0);
+    let id = v["payment_id"].as_str().unwrap();
+    let check = api
+        .handle(check_req(&format!("/check/{id}"), "203.0.113.10"))
+        .await;
+    let body: Value = serde_json::from_slice(&check.body).unwrap();
+    assert_eq!(body["delivery"], "not_required");
+}
+
+#[tokio::test]
+async fn missing_callback_url_is_not_required_and_later_url_skips_old_scans() {
+    let backend = demo_backend();
+    backend
+        .vendors
+        .lock()
+        .unwrap()
+        .get_mut("vendor-demo-a")
+        .unwrap()
+        .callback_url = None;
+    let backend = Arc::new(backend);
+    let api = api_for(backend.clone());
+    let first = api.handle(signed("POST", "/v1/scans", &scan_body())).await;
+    let created: Value = serde_json::from_slice(&first.body).unwrap();
+    assert_eq!(created["outcome"], "Done");
+    assert_eq!(backend.callback_count(), 0);
+    let id = created["payment_id"].as_str().unwrap().to_string();
+    let check = api
+        .handle(check_req(&format!("/check/{id}"), "203.0.113.10"))
+        .await;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&check.body).unwrap()["delivery"],
+        "not_required"
+    );
+    backend
+        .vendors
+        .lock()
+        .unwrap()
+        .get_mut("vendor-demo-a")
+        .unwrap()
+        .callback_url = Some("https://callbacks.example.invalid/posmos".into());
+    let text = synthetic_receipt()
+        .replace("123456789012", "123456789099")
+        .replace(
+            "12345678-9012-4aaa-8000-000000000001",
+            "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+        );
+    let receipt = parse_receipt(&text).unwrap();
+    let body = serde_json::to_vec(&serde_json::json!({
+        "date_time": receipt.date_time,
+        "terminal_id": receipt.terminal_id,
+        "uti": receipt.uti,
+        "rrn": receipt.rrn,
+        "auth_code": receipt.auth_code,
+        "response_code": receipt.response_code,
+        "total_amount_cents": receipt.total_amount_cents,
+        "dedup_key": receipt.dedup_key,
+        "profile_id": receipt.profile_id,
+    }))
+    .unwrap();
+    let second = api.handle(signed("POST", "/v1/scans", &body)).await;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&second.body).unwrap()["outcome"],
+        "Done"
+    );
+    assert_eq!(backend.callback_count(), 1);
+    let old = api
+        .handle(check_req(&format!("/check/{id}"), "203.0.113.10"))
+        .await;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&old.body).unwrap()["delivery"],
+        "not_required"
+    );
+}
+
+#[tokio::test]
+async fn invalid_callback_config_still_saves_the_scan() {
+    let backend = demo_backend();
+    backend
+        .vendors
+        .lock()
+        .unwrap()
+        .get_mut("vendor-demo-a")
+        .unwrap()
+        .callback_url = Some("http://callbacks.example.invalid/posmos".into());
+    let backend = Arc::new(backend);
+    let api = api_for(backend.clone());
+    let resp = api.handle(signed("POST", "/v1/scans", &scan_body())).await;
+    let v: Value = serde_json::from_slice(&resp.body).unwrap();
+    assert_eq!(v["outcome"], "Done");
+    assert_eq!(backend.scan_count(), 1);
+    assert_eq!(backend.callback_count(), 0);
+}
+
+#[tokio::test]
+async fn vendor_can_choose_callback_statuses() {
+    let backend = demo_backend();
+    backend
+        .vendors
+        .lock()
+        .unwrap()
+        .get_mut("vendor-demo-a")
+        .unwrap()
+        .callback_statuses = vec![posmos_api::models::PaymentStatus::Confirmed];
+    let backend = Arc::new(backend);
+    let api = api_for(backend.clone());
+    let resp = api.handle(signed("POST", "/v1/scans", &scan_body())).await;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&resp.body).unwrap()["outcome"],
+        "Done"
+    );
+    assert_eq!(backend.callback_count(), 0);
+}
+
+#[tokio::test]
+async fn duplicate_of_confirmed_payment_returns_confirmed_status() {
+    let (backend, api) = state();
+    let first = api.handle(signed("POST", "/v1/scans", &scan_body())).await;
+    let created: Value = serde_json::from_slice(&first.body).unwrap();
+    let id = created["payment_id"].as_str().unwrap().to_string();
+    let stored = backend.stored_scan_by_id(&id).unwrap();
+    posmos_api::settlement::ingest_rows(
+        backend.as_ref(),
+        backend.as_ref(),
+        backend.as_ref(),
+        backend.as_ref(),
+        backend.as_ref(),
+        backend.as_ref(),
+        vec![posmos_api::models::SettlementRow {
+            source_row_id: "row-demo-1".into(),
+            terminal_id: stored.terminal_id.clone(),
+            rrn: stored.rrn.clone(),
+            amount_cents: stored.amount_cents,
+            direction: "credit".into(),
+            transaction_time: stored.date_time.clone(),
+            settlement_date: stored.receipt_day.clone(),
+            auth_code: Some(stored.auth_code.clone()),
+        }],
+    )
+    .await
+    .unwrap();
+    let again = api.handle(signed("POST", "/v1/scans", &scan_body())).await;
+    let v: Value = serde_json::from_slice(&again.body).unwrap();
+    assert_eq!(v["outcome"], "Duplicate");
+    assert_eq!(v["payment_id"], id);
+    assert_eq!(v["internal_id"], id);
+    assert_eq!(v["payment_status"], "confirmed");
+    assert!(v["confirmed_at"].as_str().is_some());
+}
+
+#[tokio::test]
+async fn too_old_receipt_has_its_own_reason() {
+    let mut backend = MemoryBackend::demo();
+    backend.flags.max_receipt_age_hours = 1;
+    let backend = Arc::new(backend);
+    let api = api_for(backend);
+    let resp = api.handle(signed("POST", "/v1/scans", &scan_body())).await;
+    let v: Value = serde_json::from_slice(&resp.body).unwrap();
+    assert_eq!(v["outcome"], "Rejected");
+    assert_eq!(v["reason"], "receipt_too_old");
+    assert!(v["payment_id"].is_null());
+}
+
+#[tokio::test]
+async fn check_not_found_bodies_match_and_limit_store_failure_is_503() {
+    let (backend, api) = state();
+    let malformed = api
+        .handle(check_req("/check/not-a-uuid", "198.51.100.30"))
+        .await;
+    let missing = api
+        .handle(check_req(
+            "/check/aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+            "198.51.100.31",
+        ))
+        .await;
+    assert_eq!(malformed.status, 404);
+    assert_eq!(missing.status, 404);
+    assert_eq!(malformed.body, missing.body);
+    *backend.fail_limits.lock().unwrap() = true;
+    let unavailable = api
+        .handle(check_req(
+            "/check/aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+            "198.51.100.32",
+        ))
+        .await;
+    assert_eq!(unavailable.status, 503);
+    let scan = api.handle(signed("POST", "/v1/scans", &scan_body())).await;
+    assert_eq!(scan.status, 200);
+}
+
+#[tokio::test]
+async fn other_vendor_same_slip_does_not_reveal_payment_id() {
+    let mut backend = demo_backend();
+    backend.vendor_keys.insert(
+        "vendor-demo-b".into(),
+        vec![vendor_key(
+            "vendor-demo-b",
+            "key-b",
+            "vendor-b-token",
+            "vendor-b-hmac-not-for-prod",
+            true,
+        )],
+    );
+    backend.vendors.lock().unwrap().insert(
+        "vendor-demo-b".into(),
+        posmos_api::models::VendorRecord {
+            vendor_id: "vendor-demo-b".into(),
+            display_name: "Demo Vendor B".into(),
+            enabled: true,
+            max_receipt_age_hours: None,
+            callback_url: None,
+            callback_secret: None,
+            callback_statuses: vec![],
+        },
+    );
+    backend.terminals.insert(
+        "TERM-DEMO-002".into(),
+        posmos_api::models::TerminalRecord {
+            terminal_id: "TERM-DEMO-002".into(),
+            enabled: true,
+            vendor_id: Some("vendor-demo-b".into()),
+            currency: "XXX".into(),
+        },
+    );
+    let backend = Arc::new(backend);
+    let api = api_for(backend.clone());
+    let first = api.handle(signed("POST", "/v1/scans", &scan_body())).await;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&first.body).unwrap()["outcome"],
+        "Done"
+    );
+    let text = synthetic_receipt().replace("TERM-DEMO-001", "TERM-DEMO-002");
+    let receipt = parse_receipt(&text).unwrap();
+    let body = serde_json::to_vec(&serde_json::json!({
+        "date_time": receipt.date_time,
+        "terminal_id": receipt.terminal_id,
+        "uti": receipt.uti,
+        "rrn": receipt.rrn,
+        "auth_code": receipt.auth_code,
+        "response_code": receipt.response_code,
+        "total_amount_cents": receipt.total_amount_cents,
+        "dedup_key": receipt.dedup_key,
+        "profile_id": receipt.profile_id,
+    }))
+    .unwrap();
+    let resp = api
+        .handle(signed_as(
+            "vendor-b-token",
+            "vendor-b-hmac-not-for-prod",
+            "POST",
+            "/v1/scans",
+            &body,
+        ))
+        .await;
+    let v: Value = serde_json::from_slice(&resp.body).unwrap();
+    assert_eq!(v["outcome"], "Rejected");
+    assert_eq!(v["reason"], "terminal_not_allowed");
+    assert!(v["payment_id"].is_null());
+    assert_eq!(backend.scan_count(), 1);
+}
+
+#[tokio::test]
+async fn rejected_scan_is_not_a_payment_on_check() {
+    let (backend, api) = state();
+    let mut scan = posmos_api::models::ScanRecord {
+        dedup_key: "dedup-rejected".into(),
+        internal_id: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee".into(),
+        terminal_id: "TERM-DEMO-001".into(),
+        amount_cents: 12550,
+        currency: "XXX".into(),
+        scanned_at: "2026-12-21T00:01:02Z".into(),
+        outcome: posmos_api::models::ScanOutcome::Rejected,
+        date_time: "2026-12-20T23:59:01".into(),
+        uti: "12345678-9012-4aaa-8000-000000000001".into(),
+        rrn: "123456789012".into(),
+        auth_code: "A1B2C3".into(),
+        response_code: "00".into(),
+        masked_pan_last4: None,
+        tsn: None,
+        profile_id: "emv-thermal-v1".into(),
+        video_object_key: None,
+        terminal_known: true,
+        check_status: posmos_api::models::CheckStatus::Rejected,
+        vendor_id: Some("vendor-demo-a".into()),
+        confirmed_at: None,
+        callbacks_eligible: false,
+        failure_reason: None,
+        settled_amount_cents: None,
+        event_seq: 1,
+        review: false,
+        receipt_day: "2026-12-20".into(),
+        matched_row_id: None,
+        tolerant_match: false,
+        scanned_rrn: "123456789012".into(),
+        scanned_auth_code: "A1B2C3".into(),
+        settlement_rrn: None,
+        duplicate_of: None,
+        later_reading_json: None,
+    };
+    backend.insert_legacy_scan(scan.clone());
+    let resp = api
+        .handle(check_req(
+            "/check/aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+            "198.51.100.40",
+        ))
+        .await;
+    assert_eq!(resp.status, 404);
+    scan.internal_id = "bbbbbbbb-bbbb-4ccc-8ddd-eeeeeeeeeeee".into();
+}
+
+#[tokio::test]
+async fn check_ignores_forged_forwarding_headers() {
+    let (_b, api) = state();
+    let mut req = check_req("/check/not-a-uuid", "198.51.100.50");
+    req.headers
+        .insert("x-forwarded-for".into(), "203.0.113.99".into());
+    let resp = api.handle(req).await;
+    assert_eq!(resp.status, 404);
+}
+
+#[tokio::test]
+async fn existing_open_client_still_submits() {
+    let (_b, api) = state();
+    let resp = api.handle(signed("GET", "/v1/config", b"")).await;
+    assert_eq!(resp.status, 200);
+    let scan = api.handle(signed("POST", "/v1/scans", &scan_body())).await;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&scan.body).unwrap()["outcome"],
+        "Done"
+    );
 }

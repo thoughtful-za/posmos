@@ -162,13 +162,18 @@ only.
 | `GET` | `/v1/config` | Client-safe flags only |
 | `POST` | `/v1/scans` | Validate, idempotent write, optional video PUT URL |
 | `POST` | `/v1/faults` | Enabled only when `fault_report_enabled` is true |
+| `GET` | `/check/{payment_id}` | Public payment status. No login. |
 
 `POST /v1/scans` returns JSON with:
 
 | Field | Type | Contract |
 | --- | --- | --- |
 | `outcome` | string | `"Done"`, `"Duplicate"`, or `"Rejected"` |
-| `internal_id` | string or null | UUID issued by the server. Present for `Done` and `Duplicate` (duplicates reuse the original id). `null` for `Rejected`. |
+| `payment_id` | string or null | UUID issued by the server. Present for `Done` and `Duplicate`. `null` for `Rejected`. |
+| `internal_id` | string or null | Older name for `payment_id`. Same value. |
+| `payment_status` | string | `loaded` or `confirmed` when a payment id is present. |
+| `confirmed_at` | string or null | Set when settlement has confirmed the payment. |
+| `reason` | string | Optional. For example `terminal_not_allowed` or `receipt_too_old`. |
 | `video_upload` | object or null | Optional presigned PUT ticket |
 
 Host apps receive the same `internal_id` from the SDK completion callback
@@ -176,10 +181,11 @@ as `PosmosScanResult.internalId` (`String?` on Android, `String?` on iOS).
 Client-side transport failures surface as outcome `Failed` with a null id.
 The scanner UI never displays `internal_id` or extracted receipt fields.
 
-The callback worker posts signed JSON (`internal_id`, `amount_cents`,
-`currency`, `terminal_id`, `scanned_at`) to the terminal webhook. HTTP 200
-or 409 completes delivery; any other status is returned as an SQS
-`batchItemFailures` entry so the message retries up to the DLQ.
+The callback worker posts signed JSON (`payment_id`, `amount_cents`,
+`currency`, `terminal_id`, `scanned_at`, `status`, and `confirmed_at` when
+confirmed) to the vendor callback URL. HTTP 200 or 409 completes delivery.
+Receivers must treat `payment_id` + `status` as the duplicate key, because
+order is not guaranteed.
 
 ## Self-hosting
 

@@ -20,6 +20,8 @@ enum class PosmosScanOutcome {
 data class PosmosScanResult(
     val outcome: PosmosScanOutcome,
     val internalId: String?,
+    val reason: String? = null,
+    val paymentId: String? = internalId,
 ) {
     companion object {
         fun failed(): PosmosScanResult = PosmosScanResult(PosmosScanOutcome.Failed, null)
@@ -32,9 +34,13 @@ internal fun scanResultFromSubmit(response: ScanSubmitResponse): PosmosScanResul
         "Duplicate" -> PosmosScanOutcome.Duplicate
         else -> PosmosScanOutcome.Rejected
     }
+    val id = response.paymentId?.takeIf { it.isNotBlank() }
+        ?: response.internalId?.takeIf { it.isNotBlank() }
     return PosmosScanResult(
         outcome = outcome,
-        internalId = response.internalId?.takeIf { it.isNotBlank() },
+        internalId = id,
+        reason = response.reason?.takeIf { it.isNotBlank() },
+        paymentId = id,
     )
 }
 
