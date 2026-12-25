@@ -171,8 +171,12 @@ only.
 | `outcome` | string | `"Done"`, `"Duplicate"`, or `"Rejected"` |
 | `payment_id` | string or null | UUID issued by the server. Present for `Done` and `Duplicate`. `null` for `Rejected`. |
 | `internal_id` | string or null | Older name for `payment_id`. Same value. |
-| `payment_status` | string | `loaded` or `confirmed` when a payment id is present. |
+| `payment_status` | string | `loaded`, `confirmed`, or `failed`. Present when a payment id is present; omitted for `Rejected`. A rescan answered `Duplicate` returns the payment's current status, so it can be `failed`. |
 | `confirmed_at` | string or null | Set when settlement has confirmed the payment. |
+| `failure_reason` | string | Optional. Present when `payment_status` is `failed`: `not_in_settlement`, `amount_mismatch`, or `duplicate`. |
+| `settled_amount_cents` | integer | Optional. Present for `amount_mismatch`: the amount on the settlement row. |
+| `duplicate_of` | string | Optional. Present for `duplicate` when the original may be shown to the caller: the `payment_id` of the confirmed original. |
+| `event_seq` | integer | Optional. Increases when the payment status or failure reason changes. |
 | `reason` | string | Optional. For example `terminal_not_allowed` or `receipt_too_old`. |
 | `video_upload` | object or null | Optional presigned PUT ticket |
 
@@ -181,11 +185,24 @@ as `PosmosScanResult.internalId` (`String?` on Android, `String?` on iOS).
 Client-side transport failures surface as outcome `Failed` with a null id.
 The scanner UI never displays `internal_id` or extracted receipt fields.
 
-The callback worker posts signed JSON (`payment_id`, `amount_cents`,
-`currency`, `terminal_id`, `scanned_at`, `status`, and `confirmed_at` when
-confirmed) to the vendor callback URL. HTTP 200 or 409 completes delivery.
-Receivers must treat `payment_id` + `status` as the duplicate key, because
-order is not guaranteed.
+The callback worker posts signed JSON to the vendor callback URL. Every
+callback has `payment_id`, `amount_cents`, `currency`, `terminal_id`,
+`paid_at` (the slip date and time, RFC 3339 with `+02:00`), `scanned_at`,
+`status`, and `event_seq`. `status` is `loaded`, `confirmed`, or `failed`.
+A `confirmed` callback includes `confirmed_at`. A `failed` callback includes
+`failure_reason` (`not_in_settlement`, `amount_mismatch`, or `duplicate`),
+plus `settled_amount_cents` for `amount_mismatch` and `duplicate_of` for
+`duplicate` when the original may be shown to the receiver. The signature is
+the `x-posmos-signature` header, `sha256=` followed by the hex
+HMAC-SHA256 of the raw body, using the callback secret.
+
+HTTP 200 or 409 completes delivery. Any other reply, a redirect, or no reply
+within 20 seconds is retried with increasing gaps (about 1 to 15 minutes)
+for 24 hours from the first attempt, then the delivery is marked failed.
+Order is not guaranteed, and a queued callback that a newer status or reason
+has overtaken is not sent. Receivers must treat
+`payment_id` + `status` + `failure_reason` as the duplicate key and keep the
+event with the highest `event_seq`.
 
 ## Self-hosting
 
