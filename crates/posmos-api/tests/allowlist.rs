@@ -4,8 +4,8 @@ use std::sync::Mutex;
 
 use async_trait::async_trait;
 use posmos_api::allowlist::{
-    ip_allowed, parse_allow_entry, refresh_allow_list, AllowEntry, DnsAnswer, DnsLookup, ListFetch,
-    ListFetcher,
+    ip_allowed, parse_allow_entry, parse_allow_list_body, refresh_allow_list, AllowEntry,
+    DnsAnswer, DnsLookup, ListFetch, ListFetcher,
 };
 use posmos_api::models::AllowListSnapshot;
 use posmos_api::store::StoreError;
@@ -52,6 +52,20 @@ impl DnsLookup for FakeDns {
             _ => Err(StoreError::Backend),
         }
     }
+}
+
+#[test]
+fn trailing_semicolon_after_array_is_accepted() {
+    let parsed = parse_allow_list_body(b"[\"203.0.113.10\"];\n").unwrap();
+    assert_eq!(parsed, vec!["203.0.113.10".to_string()]);
+    let spaced = parse_allow_list_body(b"[\"198.51.100.20\"] ; \n").unwrap();
+    assert_eq!(spaced, vec!["198.51.100.20".to_string()]);
+}
+
+#[test]
+fn extra_text_after_array_is_malformed() {
+    assert!(parse_allow_list_body(b"[\"203.0.113.10\"]; extra").is_none());
+    assert!(parse_allow_list_body(b"[\"203.0.113.10\"];;").is_none());
 }
 
 #[test]
@@ -214,6 +228,48 @@ async fn malformed_list_keeps_last_good_copy() {
     );
     let kept = refresh_allow_list(&[url], &first, &fetcher, &dns, 1_400, 3600, 30).await;
     assert!(ip_allowed(&kept, "203.0.113.10".parse().unwrap()));
+}
+
+#[tokio::test]
+async fn trailing_semicolon_replaces_list_and_extra_text_keeps_it() {
+    let url = "https://allowlists.example.invalid/a.json".to_string();
+    let fetcher = FakeFetch {
+        responses: Mutex::new(HashMap::from([(
+            url.clone(),
+            ListFetch::Body {
+                bytes: b"[\"203.0.113.10\"];\n".to_vec(),
+                etag: Some("\"v1\"".into()),
+                last_modified: None,
+            },
+        )])),
+        calls: Mutex::new(0),
+    };
+    let dns = FakeDns {
+        answers: Mutex::new(HashMap::new()),
+        calls: Mutex::new(HashMap::new()),
+    };
+    let first = refresh_allow_list(
+        std::slice::from_ref(&url),
+        &AllowListSnapshot::default(),
+        &fetcher,
+        &dns,
+        1_000,
+        3600,
+        30,
+    )
+    .await;
+    assert!(ip_allowed(&first, "203.0.113.10".parse().unwrap()));
+    fetcher.responses.lock().unwrap().insert(
+        url.clone(),
+        ListFetch::Body {
+            bytes: b"[\"198.51.100.20\"]; extra".to_vec(),
+            etag: Some("\"v2\"".into()),
+            last_modified: None,
+        },
+    );
+    let kept = refresh_allow_list(&[url], &first, &fetcher, &dns, 1_400, 3600, 30).await;
+    assert!(ip_allowed(&kept, "203.0.113.10".parse().unwrap()));
+    assert!(!ip_allowed(&kept, "198.51.100.20".parse().unwrap()));
 }
 
 #[tokio::test]

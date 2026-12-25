@@ -276,7 +276,10 @@ If the miss counter store is unavailable, `/check` returns 503 and does not
 skip the block. Scanning is unaffected.
 
 Allow lists are refreshed by a schedule that invokes `posmos-maintenance`.
-List URLs are checked about every 5 minutes with a conditional GET. Hostnames
+A list file is a JSON array of strings. Whitespace and one trailing semicolon
+after the array are accepted. Any other trailing text is malformed and keeps
+the last good list. List URLs are checked about every 5 minutes with a
+conditional GET. Hostnames
 follow DNS TTL, with a floor so a zero TTL cannot query DNS on every request.
 Lookups read the compiled snapshot and do not fetch lists or DNS.
 

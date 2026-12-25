@@ -101,9 +101,13 @@ fn hostname_ok(host: &str) -> bool {
 }
 
 pub fn parse_allow_list_body(bytes: &[u8]) -> Option<Vec<String>> {
-    let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+    let mut stream = serde_json::Deserializer::from_slice(bytes).into_iter::<serde_json::Value>();
+    let value = stream.next()?.ok()?;
+    let rest = std::str::from_utf8(bytes.get(stream.byte_offset()..)?).ok()?;
+    let rest = rest.trim();
+    if !(rest.is_empty() || rest == ";") {
         return None;
-    };
+    }
     let items = value.as_array()?;
     let mut out = Vec::new();
     for item in items {
