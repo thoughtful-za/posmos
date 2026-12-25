@@ -28,9 +28,19 @@ APPROVED
     .to_string()
 }
 
+#[allow(clippy::type_complexity)]
 fn state() -> (
     Arc<MemoryBackend>,
-    ApiState<MemoryBackend, MemoryBackend, MemoryBackend, MemoryBackend, MemoryBackend>,
+    ApiState<
+        MemoryBackend,
+        MemoryBackend,
+        MemoryBackend,
+        MemoryBackend,
+        MemoryBackend,
+        MemoryBackend,
+        MemoryBackend,
+        MemoryBackend,
+    >,
 ) {
     let mut backend = MemoryBackend::demo();
     // The fixture receipt is fixed, so the age window must not depend on today.
@@ -42,6 +52,9 @@ fn state() -> (
         faults: backend.clone(),
         media: backend.clone(),
         queue: backend.clone(),
+        deliveries: backend.clone(),
+        limits: backend.clone(),
+        settlements: backend.clone(),
     };
     (backend, api)
 }
@@ -59,6 +72,7 @@ fn signed(method: &str, path: &str, body: &[u8]) -> ApiRequest {
         headers,
         body: body.to_vec(),
         now_unix: chrono::Utc::now().timestamp(),
+        source_ip: Some("203.0.113.10".into()),
     }
 }
 
@@ -92,6 +106,7 @@ async fn rejects_missing_auth() {
             headers: HashMap::new(),
             body: vec![],
             now_unix: chrono::Utc::now().timestamp(),
+            source_ip: Some("203.0.113.10".into()),
         })
         .await;
     assert_eq!(resp.status, 401);
@@ -122,6 +137,9 @@ async fn scan_done_then_duplicate() {
     let v: Value = serde_json::from_slice(&first.body).unwrap();
     assert_eq!(v["outcome"], "Done");
     assert!(v["internal_id"].as_str().unwrap().len() > 8);
+    assert_eq!(v["payment_id"], v["internal_id"]);
+    assert_eq!(v["payment_status"], "loaded");
+    assert!(v["confirmed_at"].is_null());
     assert!(v["video_upload"]["url"]
         .as_str()
         .unwrap()
@@ -212,9 +230,19 @@ fn demo_backend() -> MemoryBackend {
     backend
 }
 
+#[allow(clippy::type_complexity)]
 fn open_state() -> (
     Arc<MemoryBackend>,
-    ApiState<MemoryBackend, MemoryBackend, MemoryBackend, MemoryBackend, MemoryBackend>,
+    ApiState<
+        MemoryBackend,
+        MemoryBackend,
+        MemoryBackend,
+        MemoryBackend,
+        MemoryBackend,
+        MemoryBackend,
+        MemoryBackend,
+        MemoryBackend,
+    >,
 ) {
     let mut backend = demo_backend();
     backend.flags.allow_unknown_terminals = true;
@@ -225,6 +253,9 @@ fn open_state() -> (
         faults: backend.clone(),
         media: backend.clone(),
         queue: backend.clone(),
+        deliveries: backend.clone(),
+        limits: backend.clone(),
+        settlements: backend.clone(),
     };
     (backend, api)
 }
@@ -295,6 +326,9 @@ async fn disabled_terminal_rejected_even_when_flag_enabled() {
         faults: backend.clone(),
         media: backend.clone(),
         queue: backend.clone(),
+        deliveries: backend.clone(),
+        limits: backend.clone(),
+        settlements: backend.clone(),
     };
     let body = scan_body();
     let resp = api.handle(signed("POST", "/v1/scans", &body)).await;
@@ -306,10 +340,10 @@ async fn disabled_terminal_rejected_even_when_flag_enabled() {
 async fn known_terminal_without_webhook_is_stored_without_callback() {
     let mut backend = demo_backend();
     backend
-        .terminals
-        .get_mut("TERM-DEMO-001")
+        .vendors
+        .get_mut("vendor-demo-a")
         .unwrap()
-        .webhook_url = String::new();
+        .callback_url = None;
     let backend = Arc::new(backend);
     let api = ApiState {
         config: backend.clone(),
@@ -317,6 +351,9 @@ async fn known_terminal_without_webhook_is_stored_without_callback() {
         faults: backend.clone(),
         media: backend.clone(),
         queue: backend.clone(),
+        deliveries: backend.clone(),
+        limits: backend.clone(),
+        settlements: backend.clone(),
     };
     let body = scan_body();
     let resp = api.handle(signed("POST", "/v1/scans", &body)).await;
@@ -407,4 +444,178 @@ async fn fixed_receipt_hash_with_a_long_digit_run_is_accepted() {
     );
     let resp = api.handle(signed("POST", "/v1/scans", &body)).await;
     assert_eq!(resp.status, 200);
+}
+
+fn check_req(path: &str, ip: &str) -> ApiRequest {
+    ApiRequest {
+        method: "GET".into(),
+        path: path.into(),
+        headers: HashMap::new(),
+        body: vec![],
+        now_unix: 1_800_000_000,
+        source_ip: Some(ip.into()),
+    }
+}
+
+#[tokio::test]
+async fn check_returns_allow_listed_fields_only() {
+    let (_b, api) = state();
+    let scan = api.handle(signed("POST", "/v1/scans", &scan_body())).await;
+    let created: Value = serde_json::from_slice(&scan.body).unwrap();
+    let id = created["payment_id"].as_str().unwrap();
+    let resp = api
+        .handle(check_req(&format!("/check/{id}"), "203.0.113.10"))
+        .await;
+    assert_eq!(resp.status, 200);
+    let v: Value = serde_json::from_slice(&resp.body).unwrap();
+    let mut keys: Vec<_> = v.as_object().unwrap().keys().cloned().collect();
+    keys.sort();
+    assert_eq!(
+        keys,
+        vec![
+            "amount",
+            "confirmed_at",
+            "currency",
+            "delivery",
+            "event_seq",
+            "paid_at",
+            "payment_id",
+            "scanned_at",
+            "status",
+            "terminal_id"
+        ]
+    );
+    assert_eq!(v["status"], "loaded");
+    assert_eq!(v["amount"], "125.50");
+    assert!(v.get("internal_id").is_none());
+    assert!(v.get("rrn").is_none());
+    assert!(v.get("settled_amount_cents").is_none());
+    assert!(resp.headers.iter().any(|(k, _)| k == "x-robots-tag"));
+}
+
+#[tokio::test]
+async fn tenth_check_miss_blocks_and_success_does_not_reset() {
+    let (_b, api) = state();
+    let scan = api.handle(signed("POST", "/v1/scans", &scan_body())).await;
+    let created: Value = serde_json::from_slice(&scan.body).unwrap();
+    let id = created["payment_id"].as_str().unwrap().to_string();
+    for i in 0..9 {
+        let path = if i % 2 == 0 {
+            "/check/not-a-uuid".to_string()
+        } else {
+            "/check/aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee".to_string()
+        };
+        let resp = api.handle(check_req(&path, "198.51.100.20")).await;
+        assert_eq!(resp.status, 404, "miss {i}");
+    }
+    let ok = api
+        .handle(check_req(&format!("/check/{id}"), "198.51.100.20"))
+        .await;
+    assert_eq!(ok.status, 200);
+    let tenth = api
+        .handle(check_req("/check/not-a-uuid", "198.51.100.20"))
+        .await;
+    assert_eq!(tenth.status, 404);
+    let blocked = api
+        .handle(check_req(&format!("/check/{id}"), "198.51.100.20"))
+        .await;
+    assert_eq!(blocked.status, 429);
+    assert!(blocked.headers.iter().any(|(k, _)| k == "retry-after"));
+}
+
+#[tokio::test]
+async fn vendor_key_cannot_submit_another_vendors_terminal() {
+    let mut backend = demo_backend();
+    backend.vendor_keys.insert(
+        "vendor-demo-a".into(),
+        vec![posmos_api::models::VendorKey {
+            vendor_id: "vendor-demo-a".into(),
+            key_id: "key-1".into(),
+            token_sha256_hex: posmos_api::auth::sha256_hex("vendor-a-token"),
+            hmac_secret: "vendor-a-hmac-not-for-prod".into(),
+            enabled: true,
+        }],
+    );
+    backend.vendors.insert(
+        "vendor-demo-b".into(),
+        posmos_api::models::VendorRecord {
+            vendor_id: "vendor-demo-b".into(),
+            display_name: "Demo Vendor B".into(),
+            enabled: true,
+            max_receipt_age_hours: None,
+            callback_url: None,
+            callback_secret: None,
+            callback_statuses: vec![],
+        },
+    );
+    backend.terminals.insert(
+        "TERM-DEMO-002".into(),
+        posmos_api::models::TerminalRecord {
+            terminal_id: "TERM-DEMO-002".into(),
+            enabled: true,
+            vendor_id: Some("vendor-demo-b".into()),
+            currency: "XXX".into(),
+        },
+    );
+    let backend = Arc::new(backend);
+    let api = ApiState {
+        config: backend.clone(),
+        scans: backend.clone(),
+        faults: backend.clone(),
+        media: backend.clone(),
+        queue: backend.clone(),
+        deliveries: backend.clone(),
+        limits: backend.clone(),
+        settlements: backend.clone(),
+    };
+    let body = unknown_terminal_body("TERM-DEMO-002");
+    let ts = chrono::Utc::now().timestamp().to_string();
+    let sig = sign_request(
+        "vendor-a-hmac-not-for-prod",
+        &ts,
+        "POST",
+        "/v1/scans",
+        &body,
+    );
+    let mut headers = HashMap::new();
+    headers.insert("authorization".into(), "Bearer vendor-a-token".into());
+    headers.insert("x-posmos-timestamp".into(), ts);
+    headers.insert("x-posmos-signature".into(), sig);
+    let resp = api
+        .handle(ApiRequest {
+            method: "POST".into(),
+            path: "/v1/scans".into(),
+            headers,
+            body,
+            now_unix: chrono::Utc::now().timestamp(),
+            source_ip: None,
+        })
+        .await;
+    let v: Value = serde_json::from_slice(&resp.body).unwrap();
+    assert_eq!(v["outcome"], "Rejected");
+    assert_eq!(v["reason"], "terminal_not_allowed");
+    assert!(v["payment_id"].is_null());
+    assert_eq!(backend.scan_count(), 0);
+}
+
+#[tokio::test]
+async fn queue_failure_keeps_pending_delivery() {
+    let (backend, api) = state();
+    *backend.fail_enqueue.lock().unwrap() = true;
+    let body = scan_body();
+    let payload: Value = serde_json::from_slice(&body).unwrap();
+    let dedup = payload["dedup_key"].as_str().unwrap().to_string();
+    let resp = api.handle(signed("POST", "/v1/scans", &body)).await;
+    let v: Value = serde_json::from_slice(&resp.body).unwrap();
+    assert_eq!(v["outcome"], "Done");
+    let stored = backend.stored_scan(&dedup).unwrap();
+    let delivery = backend
+        .delivery(&stored.internal_id, "callback", "loaded#-#1")
+        .expect("pending delivery stored");
+    assert_eq!(delivery.state, posmos_api::models::DeliveryState::Pending);
+    *backend.fail_enqueue.lock().unwrap() = false;
+    let second = api.handle(signed("POST", "/v1/scans", &body)).await;
+    let v2: Value = serde_json::from_slice(&second.body).unwrap();
+    assert_eq!(v2["outcome"], "Duplicate");
+    assert!(backend.callback_count() >= 1);
 }

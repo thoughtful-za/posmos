@@ -56,4 +56,11 @@ final class PosmosScanResultTests: XCTestCase {
         XCTAssertEqual(PosmosScanResult.failed.outcome, .failed)
         XCTAssertNil(PosmosScanResult.failed.internalId)
     }
+
+    func testPaymentIdAndReasonAreReadWhenPresent() throws {
+        let data = Data(#"{"outcome":"Done","payment_id":"11111111-2222-3333-4444-555555555555","internal_id":"11111111-2222-3333-4444-555555555555"}"#.utf8)
+        let response = try JSONDecoder().decode(ScanSubmitResponse.self, from: data)
+        XCTAssertEqual(response.scanResult.paymentId, "11111111-2222-3333-4444-555555555555")
+        XCTAssertEqual(response.scanResult.internalId, response.scanResult.paymentId)
+    }
 }

@@ -15,8 +15,17 @@ path = "src/main.rs"
 name = "posmos_api"
 path = "src/lib.rs"
 
+[[bin]]
+name = "posmos-maintenance"
+path = "src/bin/maintenance.rs"
+
+[[bin]]
+name = "posmos-vendor"
+path = "src/bin/vendor.rs"
+
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+async-trait.workspace = true
 
 [dependencies]
 posmos-core.workspace = true
@@ -28,6 +37,7 @@ chrono.workspace = true
 hex.workspace = true
 hmac.workspace = true
 lambda_http.workspace = true
+lambda_runtime.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -38,3 +48,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
 async-trait.workspace = true
+reqwest.workspace = true
+ipnet.workspace = true
+url.workspace = true
+hickory-resolver.workspace = true

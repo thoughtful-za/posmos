@@ -7,6 +7,15 @@ pub const DEFAULT_VIDEO_MAX_BYTES: u64 = 25 * 1024 * 1024;
 pub const DEFAULT_PHOTO_MAX_BYTES: u64 = 8 * 1024 * 1024;
 pub const PRESIGN_TTL_SECS: u64 = 900;
 
+pub const DEFAULT_CHECK_MISS_LIMIT: u32 = 10;
+pub const DEFAULT_CHECK_MISS_WINDOW_SECS: u64 = 600;
+pub const DEFAULT_CHECK_BLOCK_SECS: u64 = 600;
+pub const DEFAULT_ALLOW_LIST_MAX_AGE_SECS: u64 = 3600;
+pub const DEFAULT_DNS_TTL_FLOOR_SECS: u64 = 30;
+pub const ALLOW_LIST_CHECK_INTERVAL_SECS: u64 = 300;
+pub const ALLOW_LIST_MAX_BYTES: usize = 64 * 1024;
+pub const DELIVERY_RETRY_WINDOW_SECS: i64 = 24 * 60 * 60;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClientConfigResponse {
     pub video_upload_enabled: bool,
@@ -52,8 +61,87 @@ pub struct PresignedPut {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScanResponse {
     pub outcome: ScanOutcome,
+    /// Same UUID v4 value as `internal_id`. Preferred public name.
+    pub payment_id: Option<String>,
+    /// Older name kept so published SDKs keep working.
     pub internal_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub payment_status: Option<String>,
+    pub confirmed_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failure_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub settled_amount_cents: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub event_seq: Option<u64>,
     pub video_upload: Option<PresignedPut>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+impl ScanResponse {
+    pub fn from_scan(
+        outcome: ScanOutcome,
+        scan: &ScanRecord,
+        video_upload: Option<PresignedPut>,
+    ) -> Self {
+        let failed = scan.check_status == CheckStatus::Failed;
+        Self {
+            outcome,
+            payment_id: Some(scan.internal_id.clone()),
+            internal_id: Some(scan.internal_id.clone()),
+            payment_status: Some(scan.public_status().to_string()),
+            confirmed_at: scan.confirmed_at.clone(),
+            failure_reason: if failed {
+                scan.failure_reason.clone()
+            } else {
+                None
+            },
+            settled_amount_cents: if failed
+                && scan.failure_reason.as_deref() == Some("amount_mismatch")
+            {
+                scan.settled_amount_cents
+            } else {
+                None
+            },
+            event_seq: Some(scan.event_seq),
+            video_upload,
+            reason: None,
+        }
+    }
+
+    pub fn rejected(reason: Option<&str>) -> Self {
+        Self {
+            outcome: ScanOutcome::Rejected,
+            payment_id: None,
+            internal_id: None,
+            payment_status: None,
+            confirmed_at: None,
+            failure_reason: None,
+            settled_amount_cents: None,
+            event_seq: None,
+            video_upload: None,
+            reason: reason.map(|s| s.to_string()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClientMode {
+    Open,
+    Vendor,
+}
+
+#[derive(Debug, Clone)]
+pub struct ClientRecord {
+    pub client_id: String,
+    pub token_sha256_hex: String,
+    pub hmac_secret: String,
+    pub enabled: bool,
+    pub mode: ClientMode,
+    pub vendor_id: Option<String>,
+    /// True for the legacy AUTH/CLIENT record used by published apps.
+    pub legacy: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -89,21 +177,210 @@ pub struct RuntimeFlags {
     /// terminal record are accepted and stored (collection mode).
     /// Defaults to false when the attribute is absent.
     pub allow_unknown_terminals: bool,
+    pub check_miss_limit: u32,
+    pub check_miss_window_secs: u64,
+    pub check_block_secs: u64,
+    pub allow_list_max_age_secs: u64,
+    pub dns_ttl_floor_secs: u64,
+    pub allow_list_urls: Vec<String>,
+    pub match_rrn_max_edits: u32,
+    pub match_auth_max_edits: u32,
+    pub match_time_window_secs: i64,
+    pub match_min_score: u32,
+    pub match_nearby_days: i64,
+    pub settlement_overdue_hours: i64,
+}
+
+impl RuntimeFlags {
+    pub fn defaults_for_tests() -> Self {
+        Self {
+            video_upload_enabled: true,
+            fault_report_enabled: true,
+            max_receipt_age_hours: 24,
+            video_max_bytes: 25 * 1024 * 1024,
+            photo_max_bytes: 8 * 1024 * 1024,
+            allow_unknown_terminals: false,
+            check_miss_limit: DEFAULT_CHECK_MISS_LIMIT,
+            check_miss_window_secs: DEFAULT_CHECK_MISS_WINDOW_SECS,
+            check_block_secs: DEFAULT_CHECK_BLOCK_SECS,
+            allow_list_max_age_secs: DEFAULT_ALLOW_LIST_MAX_AGE_SECS,
+            dns_ttl_floor_secs: DEFAULT_DNS_TTL_FLOOR_SECS,
+            allow_list_urls: Vec::new(),
+            match_rrn_max_edits: 2,
+            match_auth_max_edits: 1,
+            match_time_window_secs: 15 * 60,
+            match_min_score: 4,
+            match_nearby_days: 2,
+            settlement_overdue_hours: 48,
+        }
+    }
+
+    pub fn match_config(&self) -> crate::reconcile::MatchConfig {
+        crate::reconcile::MatchConfig {
+            rrn_max_edits: self.match_rrn_max_edits,
+            auth_max_edits: self.match_auth_max_edits,
+            time_window_secs: self.match_time_window_secs,
+            min_score: self.match_min_score,
+            nearby_days: self.match_nearby_days,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
 pub struct AuthMaterial {
     pub token_sha256_hex: String,
     pub hmac_secret: String,
+    /// Keyed hash secret for /check client identifiers. Never logged.
+    pub check_ip_hmac_secret: String,
 }
 
 #[derive(Debug, Clone)]
 pub struct TerminalRecord {
     pub terminal_id: String,
     pub enabled: bool,
+    pub vendor_id: Option<String>,
+    pub currency: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct VendorRecord {
+    pub vendor_id: String,
+    pub display_name: String,
+    pub enabled: bool,
+    pub max_receipt_age_hours: Option<u32>,
+    pub callback_url: Option<String>,
+    pub callback_secret: Option<String>,
+    pub callback_statuses: Vec<PaymentStatus>,
+}
+
+impl VendorRecord {
+    pub fn callback_config_ok(&self) -> bool {
+        match (&self.callback_url, &self.callback_secret) {
+            (None, _) => true,
+            (Some(url), Some(secret)) => {
+                !secret.is_empty() && url.starts_with("https://") && !url.contains('@')
+            }
+            (Some(_), None) => false,
+        }
+    }
+
+    pub fn wants_status(&self, status: PaymentStatus) -> bool {
+        if self.callback_statuses.is_empty() {
+            return true;
+        }
+        self.callback_statuses.contains(&status)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct VendorKey {
+    pub vendor_id: String,
+    pub key_id: String,
+    pub token_sha256_hex: String,
+    pub hmac_secret: String,
+    pub enabled: bool,
+}
+
+/// Kept as an alias so scan records can keep a stable stored attribute.
+pub type GroupRecord = VendorRecord;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MethodKind {
+    Webhook,
+    Other(String),
+}
+
+impl MethodKind {
+    pub fn parse(raw: &str) -> Self {
+        match raw {
+            "webhook" => Self::Webhook,
+            other => Self::Other(other.to_string()),
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Webhook => "webhook",
+            Self::Other(v) => v.as_str(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct DeliveryMethod {
+    pub method_id: String,
+    pub kind: MethodKind,
+    pub enabled: bool,
     pub webhook_url: String,
     pub webhook_secret: String,
-    pub currency: String,
+    /// Statuses this method wants. Empty means loaded, confirmed and failed.
+    pub statuses: Vec<PaymentStatus>,
+}
+
+impl DeliveryMethod {
+    pub fn wants(&self, status: PaymentStatus) -> bool {
+        if self.statuses.is_empty() {
+            return true;
+        }
+        self.statuses.contains(&status)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PaymentStatus {
+    Loaded,
+    Confirmed,
+    Failed,
+}
+
+impl PaymentStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Loaded => "loaded",
+            Self::Confirmed => "confirmed",
+            Self::Failed => "failed",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "loaded" => Some(Self::Loaded),
+            "confirmed" => Some(Self::Confirmed),
+            "failed" => Some(Self::Failed),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckStatus {
+    Loaded,
+    Confirmed,
+    Failed,
+    Rejected,
+}
+
+impl CheckStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Loaded => "loaded",
+            Self::Confirmed => "confirmed",
+            Self::Failed => "failed",
+            Self::Rejected => "rejected",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        match raw {
+            "rejected" => Self::Rejected,
+            "confirmed" => Self::Confirmed,
+            "failed" => Self::Failed,
+            // Existing scans stored before this change count as loaded.
+            _ => Self::Loaded,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -129,13 +406,222 @@ pub struct ScanRecord {
     pub video_object_key: Option<String>,
     /// False when the terminal had no terminal record (unknown terminal).
     pub terminal_known: bool,
+    pub check_status: CheckStatus,
+    pub vendor_id: Option<String>,
+    pub confirmed_at: Option<String>,
+    /// False for scans saved before callbacks were introduced, and for
+    /// save-only scans. Confirming those must not enqueue callbacks.
+    pub callbacks_eligible: bool,
+    pub failure_reason: Option<String>,
+    pub settled_amount_cents: Option<i64>,
+    pub event_seq: u64,
+    /// Internal only. Public status stays loaded while this is true.
+    pub review: bool,
+    pub receipt_day: String,
+    pub matched_row_id: Option<String>,
+    pub tolerant_match: bool,
+    pub scanned_rrn: String,
+    pub scanned_auth_code: String,
+    pub settlement_rrn: Option<String>,
+}
+
+impl ScanRecord {
+    pub fn public_status(&self) -> &'static str {
+        if self.review && self.check_status == CheckStatus::Loaded {
+            "loaded"
+        } else {
+            self.check_status.as_str()
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CallbackMessage {
     pub internal_id: String,
+    pub method_id: String,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettlementDirection {
+    Credit,
+    Debit,
+}
+
+impl SettlementDirection {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "credit" => Some(Self::Credit),
+            "debit" => Some(Self::Debit),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Credit => "credit",
+            Self::Debit => "debit",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SettlementRow {
+    pub source_row_id: String,
+    pub terminal_id: String,
+    pub rrn: String,
     pub amount_cents: i64,
+    pub direction: String,
+    pub transaction_time: String,
+    pub settlement_date: String,
+    #[serde(default)]
+    pub auth_code: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SettlementDay {
+    pub day: String,
+    pub complete: bool,
+    pub expected_count: u32,
+    pub expected_total_cents: i64,
+    pub overdue_logged: bool,
+}
+
+impl SettlementDay {
+    pub fn consistent(&self, stored_count: u32, stored_total: i64) -> bool {
+        self.complete
+            && stored_count == self.expected_count
+            && stored_total == self.expected_total_cents
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SettlementRecord {
+    pub row: SettlementRow,
+    pub matched_internal_id: Option<String>,
+    pub mismatch_reason: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct MismatchRecord {
+    pub internal_id: String,
+    pub source_row_id: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeliveryState {
+    Pending,
+    Delivered,
+    Failed,
+}
+
+impl DeliveryState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Delivered => "delivered",
+            Self::Failed => "failed",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        match raw {
+            "delivered" => Self::Delivered,
+            "failed" => Self::Failed,
+            _ => Self::Pending,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct DeliveryRecord {
+    pub internal_id: String,
+    pub method_id: String,
+    pub status: String,
+    pub method_kind: String,
+    pub dedup_key: String,
+    pub vendor_id: String,
+    pub state: DeliveryState,
+    pub attempts: u32,
+    pub last_http_status: Option<u16>,
+    pub last_attempt_at: Option<String>,
+    pub delivered_at: Option<String>,
+    pub external_ref: Option<String>,
+    pub next_attempt_at: i64,
+    pub first_attempt_at: Option<i64>,
+    pub created_at: i64,
+    pub lease_until: i64,
+    pub queued: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CheckResponse {
+    pub payment_id: String,
+    pub status: String,
+    pub amount: String,
     pub currency: String,
     pub terminal_id: String,
+    pub paid_at: String,
     pub scanned_at: String,
+    pub confirmed_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failure_reason: Option<String>,
+    pub event_seq: u64,
+    pub delivery: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct CheckLimitRecord {
+    pub miss_count: u32,
+    pub window_start: i64,
+    pub blocked_until: i64,
+    pub version: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct AllowListSnapshot {
+    pub compiled_cidrs: Vec<String>,
+    pub lists: Vec<StoredAllowList>,
+    pub hosts: Vec<StoredHostResolution>,
+    pub updated_at: i64,
+    pub usable: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoredAllowList {
+    pub url: String,
+    pub etag: Option<String>,
+    pub last_modified: Option<String>,
+    pub entries: Vec<String>,
+    pub checked_at: i64,
+    pub fetched_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoredHostResolution {
+    pub hostname: String,
+    pub addresses: Vec<String>,
+    pub ttl_secs: u64,
+    pub resolved_at: i64,
+    pub expires_at: i64,
+}
+
+pub fn amount_from_cents(cents: i64) -> String {
+    let sign = if cents < 0 { "-" } else { "" };
+    let abs = cents.unsigned_abs();
+    format!("{sign}{}.{:02}", abs / 100, abs % 100)
+}
+
+pub fn summarise_delivery(states: &[DeliveryState]) -> &'static str {
+    if states.is_empty() {
+        return "not_required";
+    }
+    if states.contains(&DeliveryState::Pending) {
+        return "pending";
+    }
+    if states.contains(&DeliveryState::Failed) {
+        return "failed";
+    }
+    "delivered"
 }

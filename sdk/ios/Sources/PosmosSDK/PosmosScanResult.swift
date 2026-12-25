@@ -17,10 +17,19 @@ public enum PosmosScanOutcome: Equatable, Sendable {
 public struct PosmosScanResult: Equatable, Sendable {
     public let outcome: PosmosScanOutcome
     public let internalId: String?
+    public let paymentId: String?
+    public let reason: String?
 
-    public init(outcome: PosmosScanOutcome, internalId: String?) {
+    public init(
+        outcome: PosmosScanOutcome,
+        internalId: String?,
+        paymentId: String? = nil,
+        reason: String? = nil
+    ) {
         self.outcome = outcome
         self.internalId = internalId
+        self.paymentId = paymentId ?? internalId
+        self.reason = reason
     }
 
     public static let failed = PosmosScanResult(outcome: .failed, internalId: nil)
@@ -34,8 +43,9 @@ extension ScanSubmitResponse {
         case "Duplicate": mapped = .duplicate
         default: mapped = .rejected
         }
-        let id = internalId.flatMap { $0.isEmpty ? nil : $0 }
-        return PosmosScanResult(outcome: mapped, internalId: id)
+        let id = (paymentId ?? internalId).flatMap { $0.isEmpty ? nil : $0 }
+        let why = reason.flatMap { $0.isEmpty ? nil : $0 }
+        return PosmosScanResult(outcome: mapped, internalId: id, paymentId: id, reason: why)
     }
 }
 
@@ -59,11 +69,15 @@ public struct PosmosPresignedPut: Decodable, Sendable {
 struct ScanSubmitResponse: Decodable {
     let outcome: String
     let internalId: String?
+    let paymentId: String?
+    let reason: String?
     let videoUpload: PosmosPresignedPut?
 
     enum CodingKeys: String, CodingKey {
         case outcome
         case internalId = "internal_id"
+        case paymentId = "payment_id"
+        case reason
         case videoUpload = "video_upload"
     }
 }

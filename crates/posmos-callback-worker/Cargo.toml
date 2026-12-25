@@ -16,8 +16,11 @@ name = "posmos_callback_worker"
 path = "src/lib.rs"
 
 [dependencies]
+posmos-api.workspace = true
 aws-config.workspace = true
 aws-sdk-dynamodb.workspace = true
+aws-sdk-sqs.workspace = true
+chrono.workspace = true
 hex.workspace = true
 hmac.workspace = true
 lambda_runtime.workspace = true
@@ -28,3 +31,5 @@ sha2.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+url.workspace = true
+ipnet.workspace = true

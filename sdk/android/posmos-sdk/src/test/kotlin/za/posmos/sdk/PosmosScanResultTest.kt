@@ -53,4 +53,17 @@ class PosmosScanResultTest {
         assertEquals(PosmosScanOutcome.Failed, result.outcome)
         assertNull(result.internalId)
     }
+
+    @Test
+    fun paymentIdAndReasonAreReadWhenPresent() {
+        val parsed = parseScanSubmitResponse(
+            JSONObject(
+                """{"outcome":"Rejected","payment_id":null,"internal_id":null,"reason":"terminal_not_allowed"}""",
+            ),
+        )
+        val result = scanResultFromSubmit(parsed)
+        assertEquals(PosmosScanOutcome.Rejected, result.outcome)
+        assertEquals("terminal_not_allowed", result.reason)
+        assertNull(result.paymentId)
+    }
 }

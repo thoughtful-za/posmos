@@ -1,9 +1,10 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use lambda_http::{run, service_fn, Body, Error, Request, Response};
+use lambda_http::{run, service_fn, Body, Error, Request, RequestExt, Response};
 use posmos_api::aws::{
-    required_env, AwsCallbackQueue, AwsConfigStore, AwsFaultStore, AwsMediaStore, AwsScanStore,
+    required_env, AwsCallbackQueue, AwsConfigStore, AwsDeliveryStore, AwsFaultStore, AwsLimitStore,
+    AwsMediaStore, AwsScanStore, AwsSettlementStore,
 };
 use posmos_api::handler::{ApiRequest, ApiState};
 
@@ -21,6 +22,9 @@ async fn main() -> Result<(), Error> {
     let faults_table = required_env("FAULTS_TABLE").map_err(Error::from)?;
     let media_bucket = required_env("MEDIA_BUCKET").map_err(Error::from)?;
     let callbacks_queue = required_env("CALLBACKS_QUEUE_URL").map_err(Error::from)?;
+    let deliveries_table = required_env("DELIVERIES_TABLE").map_err(Error::from)?;
+    let settlement_table = required_env("SETTLEMENT_TABLE").map_err(Error::from)?;
+    let limits_table = required_env("CHECK_LIMITS_TABLE").map_err(Error::from)?;
 
     let shared = aws_config::load_from_env().await;
     let dynamo = aws_sdk_dynamodb::Client::new(&shared);
@@ -30,9 +34,12 @@ async fn main() -> Result<(), Error> {
     let state = Arc::new(ApiState {
         config: Arc::new(AwsConfigStore::new(dynamo.clone(), config_table)),
         scans: Arc::new(AwsScanStore::new(dynamo.clone(), scans_table)),
-        faults: Arc::new(AwsFaultStore::new(dynamo, faults_table)),
+        faults: Arc::new(AwsFaultStore::new(dynamo.clone(), faults_table)),
         media: Arc::new(AwsMediaStore::new(s3, media_bucket)),
         queue: Arc::new(AwsCallbackQueue::new(sqs, callbacks_queue)),
+        deliveries: Arc::new(AwsDeliveryStore::new(dynamo.clone(), deliveries_table)),
+        limits: Arc::new(AwsLimitStore::new(dynamo.clone(), limits_table)),
+        settlements: Arc::new(AwsSettlementStore::new(dynamo, settlement_table)),
     });
 
     run(service_fn(move |req: Request| {
@@ -42,8 +49,9 @@ async fn main() -> Result<(), Error> {
     .await
 }
 
-async fn dispatch<C, S, F, M, Q>(
-    state: Arc<ApiState<C, S, F, M, Q>>,
+#[allow(clippy::type_complexity)]
+async fn dispatch<C, S, F, M, Q, D, L, T>(
+    state: Arc<ApiState<C, S, F, M, Q, D, L, T>>,
     req: Request,
 ) -> Result<Response<Body>, Error>
 where
@@ -52,9 +60,13 @@ where
     F: posmos_api::store::FaultStore,
     M: posmos_api::store::MediaStore,
     Q: posmos_api::store::CallbackQueue,
+    D: posmos_api::store::DeliveryStore,
+    L: posmos_api::store::LimitStore,
+    T: posmos_api::store::SettlementStore,
 {
     let method = req.method().as_str().to_string();
     let path = req.uri().path().to_string();
+    let source_ip = source_ip_from_request(&req);
     let mut headers = HashMap::new();
     for (k, v) in req.headers().iter() {
         if let Ok(val) = v.to_str() {
@@ -77,6 +89,7 @@ where
             headers,
             body,
             now_unix: chrono::Utc::now().timestamp(),
+            source_ip,
         })
         .await;
 
@@ -87,5 +100,18 @@ where
     if api_resp.status == 401 {
         builder = builder.header("www-authenticate", "Bearer");
     }
+    for (name, value) in api_resp.headers {
+        builder = builder.header(name, value);
+    }
     Ok(builder.body(Body::Binary(api_resp.body))?)
+}
+
+fn source_ip_from_request(req: &Request) -> Option<String> {
+    match req.request_context_ref() {
+        Some(lambda_http::request::RequestContext::ApiGatewayV1(ctx)) => {
+            ctx.identity.source_ip.clone()
+        }
+        Some(lambda_http::request::RequestContext::ApiGatewayV2(ctx)) => ctx.http.source_ip.clone(),
+        _ => None,
+    }
 }
