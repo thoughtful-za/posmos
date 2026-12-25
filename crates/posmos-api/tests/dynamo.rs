@@ -60,7 +60,7 @@ fn sample_scan() -> ScanRecord {
 #[tokio::test]
 async fn dynamo_store_keeps_fields_and_lists_due_deliveries() {
     let client = client().await;
-    let prefix = format!("t{}", chrono::Utc::now().timestamp_millis());
+    let prefix = format!("t{}", uuid::Uuid::new_v4().simple());
     create_tables(&client, &prefix).await.unwrap();
     let scans = AwsScanStore::new(client.clone(), table_name(&prefix, SCANS_TABLE));
     let deliveries = AwsDeliveryStore::new(client.clone(), table_name(&prefix, DELIVERIES_TABLE));
@@ -151,7 +151,7 @@ async fn dynamo_store_keeps_fields_and_lists_due_deliveries() {
 #[tokio::test]
 async fn dynamo_legacy_scan_without_event_seq_can_be_updated() {
     let client = client().await;
-    let prefix = format!("L{}", chrono::Utc::now().timestamp_millis());
+    let prefix = format!("L{}", uuid::Uuid::new_v4().simple());
     create_tables(&client, &prefix).await.unwrap();
     let table = table_name(&prefix, SCANS_TABLE);
     client

@@ -44,14 +44,16 @@ impl World {
 
     pub async fn dynamo() -> Self {
         let client = local_client().await;
-        let prefix = format!(
-            "w{}{}",
-            chrono::Utc::now().timestamp_millis(),
-            std::process::id()
-        );
-        create_tables(&client, &prefix)
-            .await
-            .expect("create DynamoDB Local tables");
+        let prefix = format!("w{}", uuid::Uuid::new_v4().simple());
+        let mut created = false;
+        for _ in 0..8 {
+            if create_tables(&client, &prefix).await.is_ok() {
+                created = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+        assert!(created, "create DynamoDB Local tables");
         seed_demo(&client, &prefix).await;
         let queue = Arc::new(MemoryBackend::demo());
         let fail_commit = Arc::new(std::sync::atomic::AtomicU32::new(0));

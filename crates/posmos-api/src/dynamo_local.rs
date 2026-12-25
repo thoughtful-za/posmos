@@ -10,6 +10,8 @@ use crate::schema::{TableSchema, TABLES};
 use crate::store::StoreError;
 
 pub async fn create_tables(client: &Client, prefix: &str) -> Result<(), StoreError> {
+    static CREATE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _guard = CREATE_LOCK.lock().await;
     for table in TABLES {
         create_table(client, prefix, table).await?;
     }
