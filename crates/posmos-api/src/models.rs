@@ -15,6 +15,10 @@ pub const DEFAULT_DNS_TTL_FLOOR_SECS: u64 = 30;
 pub const ALLOW_LIST_CHECK_INTERVAL_SECS: u64 = 300;
 pub const ALLOW_LIST_MAX_BYTES: usize = 64 * 1024;
 pub const DELIVERY_RETRY_WINDOW_SECS: i64 = 24 * 60 * 60;
+/// How long a queued delivery stays hidden from the sweep if the message is lost.
+pub const DELIVERY_QUEUE_HOLD_SECS: i64 = 60;
+/// DynamoDB transactions may contain at most 100 items.
+pub const DYNAMO_TRANSACT_LIMIT: usize = 100;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClientConfigResponse {
@@ -544,6 +548,7 @@ pub enum DeliveryState {
     Delivered,
     Failed,
     Skipped,
+    Review,
 }
 
 impl DeliveryState {
@@ -553,6 +558,7 @@ impl DeliveryState {
             Self::Delivered => "delivered",
             Self::Failed => "failed",
             Self::Skipped => "skipped",
+            Self::Review => "review",
         }
     }
 
@@ -561,6 +567,7 @@ impl DeliveryState {
             "delivered" => Self::Delivered,
             "failed" => Self::Failed,
             "skipped" => Self::Skipped,
+            "review" => Self::Review,
             _ => Self::Pending,
         }
     }
@@ -585,6 +592,14 @@ pub struct DeliveryRecord {
     pub created_at: i64,
     pub lease_until: i64,
     pub queued: bool,
+    /// Unix time after which a queued delivery is treated as lost and swept again.
+    pub queued_until: i64,
+}
+
+impl DeliveryRecord {
+    pub fn queue_hold_active(&self, now_unix: i64) -> bool {
+        self.queued_until > now_unix
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -640,11 +655,14 @@ pub struct StoredHostResolution {
 }
 
 /// Slip date and time as RFC 3339 with the South African offset.
-pub fn paid_at_from_receipt(date_time: &str) -> String {
-    match chrono::NaiveDateTime::parse_from_str(date_time, "%Y-%m-%dT%H:%M:%S") {
-        Ok(dt) => format!("{}+02:00", dt.format("%Y-%m-%dT%H:%M:%S")),
-        Err(_) => date_time.to_string(),
-    }
+pub fn paid_at_from_receipt(date_time: &str) -> Option<String> {
+    chrono::NaiveDateTime::parse_from_str(date_time, "%Y-%m-%dT%H:%M:%S")
+        .ok()
+        .map(|dt| format!("{}+02:00", dt.format("%Y-%m-%dT%H:%M:%S")))
+}
+
+pub fn receipt_time_parseable(date_time: &str) -> bool {
+    paid_at_from_receipt(date_time).is_some()
 }
 
 pub fn amount_from_cents(cents: i64) -> String {
@@ -660,7 +678,7 @@ pub fn summarise_delivery(states: &[DeliveryState]) -> &'static str {
     if states.contains(&DeliveryState::Pending) {
         return "pending";
     }
-    if states.contains(&DeliveryState::Failed) {
+    if states.contains(&DeliveryState::Failed) || states.contains(&DeliveryState::Review) {
         return "failed";
     }
     if states.iter().all(|s| *s == DeliveryState::Skipped) {

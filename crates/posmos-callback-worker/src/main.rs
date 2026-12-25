@@ -1,4 +1,5 @@
 use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
 
 use chrono::Utc;
 use lambda_runtime::{run, service_fn, Error, LambdaEvent};
@@ -7,12 +8,22 @@ use posmos_api::ip::is_public_ip;
 use posmos_api::models::{DeliveryRecord, DeliveryState};
 use posmos_api::store::{CallbackQueue, ConfigStore, DeliveryStore, ScanStore};
 use posmos_callback_worker::{
-    callback_overtaken, delivery_not_due, delivery_succeeded, https_webhook_ok,
-    is_legacy_queue_message, next_backoff_secs, retry_window_exhausted, should_skip_send,
-    sign_webhook, webhook_host, webhook_payload, BatchItemFailure, CallbackMessage,
-    SqsBatchResponse, SqsEvent, CALLBACK_HTTP_TIMEOUT_SECS, CALLBACK_LEASE_SECS,
+    callback_overtaken, delivery_not_due, delivery_succeeded, hide_foreign_duplicate,
+    https_webhook_ok, is_legacy_queue_message, next_backoff_secs, retry_window_exhausted,
+    should_skip_send, sign_webhook, webhook_host, webhook_payload, BatchItemFailure,
+    CallbackMessage, SqsBatchResponse, SqsEvent, CALLBACK_HTTP_TIMEOUT_SECS, CALLBACK_LEASE_SECS,
 };
 use serde_json::Value;
+use tokio::sync::OnceCell;
+
+struct Stores {
+    config: AwsConfigStore,
+    scans: AwsScanStore,
+    deliveries: AwsDeliveryStore,
+    queue: AwsCallbackQueue,
+}
+
+static STORES: OnceCell<Arc<Stores>> = OnceCell::const_new();
 
 #[tokio::main]
 async fn main() -> Result<(), Error> {
@@ -75,28 +86,27 @@ async fn handle(event: LambdaEvent<Value>) -> Result<Value, Error> {
     }
 }
 
-async fn stores() -> Result<
-    (
-        AwsConfigStore,
-        AwsScanStore,
-        AwsDeliveryStore,
-        AwsCallbackQueue,
-    ),
-    String,
-> {
-    let config_table = std::env::var("CONFIG_TABLE").map_err(|_| "CONFIG_TABLE")?;
-    let scans_table = std::env::var("SCANS_TABLE").map_err(|_| "SCANS_TABLE")?;
-    let deliveries_table = std::env::var("DELIVERIES_TABLE").map_err(|_| "DELIVERIES_TABLE")?;
-    let queue_url = std::env::var("CALLBACKS_QUEUE_URL").map_err(|_| "CALLBACKS_QUEUE_URL")?;
-    let shared = aws_config::load_from_env().await;
-    let dynamo = aws_sdk_dynamodb::Client::new(&shared);
-    let sqs = aws_sdk_sqs::Client::new(&shared);
-    Ok((
-        AwsConfigStore::new(dynamo.clone(), config_table),
-        AwsScanStore::new(dynamo.clone(), scans_table),
-        AwsDeliveryStore::new(dynamo, deliveries_table),
-        AwsCallbackQueue::new(sqs, queue_url),
-    ))
+async fn stores() -> Result<Arc<Stores>, String> {
+    STORES
+        .get_or_try_init(|| async {
+            let config_table = std::env::var("CONFIG_TABLE").map_err(|_| "CONFIG_TABLE")?;
+            let scans_table = std::env::var("SCANS_TABLE").map_err(|_| "SCANS_TABLE")?;
+            let deliveries_table =
+                std::env::var("DELIVERIES_TABLE").map_err(|_| "DELIVERIES_TABLE")?;
+            let queue_url =
+                std::env::var("CALLBACKS_QUEUE_URL").map_err(|_| "CALLBACKS_QUEUE_URL")?;
+            let shared = aws_config::load_from_env().await;
+            let dynamo = aws_sdk_dynamodb::Client::new(&shared);
+            let sqs = aws_sdk_sqs::Client::new(&shared);
+            Ok(Arc::new(Stores {
+                config: AwsConfigStore::new(dynamo.clone(), config_table),
+                scans: AwsScanStore::new(dynamo.clone(), scans_table),
+                deliveries: AwsDeliveryStore::new(dynamo, deliveries_table),
+                queue: AwsCallbackQueue::new(sqs, queue_url),
+            }))
+        })
+        .await
+        .cloned()
 }
 
 async fn process_body(body: &str) -> Result<(), ()> {
@@ -123,9 +133,24 @@ async fn process_body(body: &str) -> Result<(), ()> {
 
 async fn defer(deliveries: &AwsDeliveryStore, record: &mut DeliveryRecord, secs: i64) {
     record.queued = false;
+    record.queued_until = 0;
     record.lease_until = 0;
     record.next_attempt_at = Utc::now().timestamp() + secs;
     let _ = deliveries.save(record).await;
+}
+
+async fn load_scan(
+    scans: &AwsScanStore,
+    record: &DeliveryRecord,
+) -> Result<posmos_api::models::ScanRecord, ()> {
+    if !record.dedup_key.is_empty() {
+        scans.get_by_dedup(&record.dedup_key).await.map_err(|_| ())
+    } else {
+        scans
+            .get_by_internal_id(&record.internal_id)
+            .await
+            .map_err(|_| ())
+    }
 }
 
 async fn deliver(
@@ -135,7 +160,10 @@ async fn deliver(
     status: &str,
     queued_seq: u64,
 ) -> Result<(), ()> {
-    let (config, scans, deliveries, _queue) = stores().await.map_err(|_| ())?;
+    let stores = stores().await.map_err(|_| ())?;
+    let config = &stores.config;
+    let scans = &stores.scans;
+    let deliveries = &stores.deliveries;
     let mut record = deliveries
         .get(payment_id, method_id, delivery_key)
         .await
@@ -146,6 +174,7 @@ async fn deliver(
     let now = Utc::now().timestamp();
     if delivery_not_due(&record, now) {
         record.queued = false;
+        record.queued_until = 0;
         deliveries.save(&record).await.map_err(|_| ())?;
         return Ok(());
     }
@@ -164,9 +193,22 @@ async fn deliver(
     }
     record.lease_until = now + CALLBACK_LEASE_SECS;
     record.queued = false;
-    let scan_now = scans.get_by_internal_id(payment_id).await.map_err(|_| ())?;
+    record.queued_until = 0;
+    let scan_now = load_scan(scans, &record).await?;
+    if posmos_api::models::paid_at_from_receipt(&scan_now.date_time).is_none() {
+        record.state = DeliveryState::Review;
+        record.lease_until = 0;
+        deliveries.save(&record).await.map_err(|_| ())?;
+        tracing::error!(
+            payment_id,
+            method_id,
+            reason = "unparseable_receipt_time",
+            "delivery held for internal review"
+        );
+        return Ok(());
+    }
     let existing = deliveries.list_for_scan(payment_id).await.map_err(|_| ())?;
-    if callback_overtaken(&existing, &record.vendor_id, delivery_key, queued_seq) {
+    if callback_overtaken(&existing, method_id, delivery_key, queued_seq) {
         record.state = DeliveryState::Skipped;
         record.lease_until = 0;
         deliveries.save(&record).await.map_err(|_| ())?;
@@ -174,39 +216,39 @@ async fn deliver(
     }
     let vendor = config.vendor(&record.vendor_id).await.map_err(|_| ())?;
     if !vendor.enabled {
-        defer(&deliveries, &mut record, 60).await;
+        defer(deliveries, &mut record, 60).await;
         return Ok(());
     }
     let methods = config.methods(&record.vendor_id).await.map_err(|_| ())?;
     let method = match methods.into_iter().find(|m| m.method_id == method_id) {
         Some(method) => method,
         None => {
-            defer(&deliveries, &mut record, 60).await;
+            defer(deliveries, &mut record, 60).await;
             return Ok(());
         }
     };
     if !https_webhook_ok(&method.webhook_url) {
         tracing::error!(vendor_id = %record.vendor_id, reason = "invalid_callback_config", "callback not sent");
-        defer(&deliveries, &mut record, 300).await;
+        defer(deliveries, &mut record, 300).await;
         return Ok(());
     }
     let host = match webhook_host(&method.webhook_url) {
         Some(host) => host,
         None => {
-            defer(&deliveries, &mut record, 300).await;
+            defer(deliveries, &mut record, 300).await;
             return Ok(());
         }
     };
     let addrs = match resolve_host(&host).await {
         Ok(addrs) => addrs,
         Err(_) => {
-            defer(&deliveries, &mut record, 60).await;
+            defer(deliveries, &mut record, 60).await;
             return Ok(());
         }
     };
     if addrs.is_empty() || !addrs.iter().copied().all(is_public_ip) {
         tracing::error!(vendor_id = %record.vendor_id, reason = "private_callback_host", "callback not sent");
-        defer(&deliveries, &mut record, 300).await;
+        defer(deliveries, &mut record, 300).await;
         return Ok(());
     }
     let pinned = SocketAddr::new(addrs[0], 443);
@@ -219,7 +261,7 @@ async fn deliver(
     {
         Ok(client) => client,
         Err(_) => {
-            defer(&deliveries, &mut record, 60).await;
+            defer(deliveries, &mut record, 60).await;
             return Ok(());
         }
     };
@@ -243,9 +285,7 @@ async fn deliver(
                 }
                 _ => false,
             };
-            if !visible {
-                scan.duplicate_of = None;
-            }
+            hide_foreign_duplicate(&mut scan, visible);
         }
     }
     let payload = webhook_payload(&scan, status).map_err(|_| ())?;
@@ -295,6 +335,7 @@ async fn deliver(
     record.state = DeliveryState::Pending;
     record.next_attempt_at = now_dt.timestamp() + next_backoff_secs(record.attempts);
     record.queued = false;
+    record.queued_until = 0;
     record.lease_until = 0;
     deliveries.save(&record).await.map_err(|_| ())?;
     Ok(())
@@ -310,13 +351,17 @@ async fn resolve_host(host: &str) -> Result<Vec<IpAddr>, ()> {
 }
 
 async fn sweep() -> Result<(), String> {
-    let (_config, _scans, deliveries, queue) = stores().await?;
+    let stores = stores().await?;
+    let deliveries = &stores.deliveries;
+    let queue = &stores.queue;
     let due = deliveries
         .list_due(Utc::now().timestamp())
         .await
         .map_err(|_| "due".to_string())?;
     for mut record in due {
-        if record.queued || record.lease_until > Utc::now().timestamp() {
+        if record.queue_hold_active(Utc::now().timestamp())
+            || record.lease_until > Utc::now().timestamp()
+        {
             continue;
         }
         if queue
@@ -338,7 +383,9 @@ async fn sweep() -> Result<(), String> {
 }
 
 async fn resend(payment_id: &str, method_id: &str, status: &str) -> Result<(), String> {
-    let (_config, _scans, deliveries, queue) = stores().await?;
+    let stores = stores().await?;
+    let deliveries = &stores.deliveries;
+    let queue = &stores.queue;
     let mut record: DeliveryRecord = deliveries
         .get(payment_id, method_id, status)
         .await
@@ -351,6 +398,7 @@ async fn resend(payment_id: &str, method_id: &str, status: &str) -> Result<(), S
     record.first_attempt_at = None;
     record.next_attempt_at = Utc::now().timestamp();
     record.queued = false;
+    record.queued_until = 0;
     record.lease_until = 0;
     deliveries
         .save(&record)

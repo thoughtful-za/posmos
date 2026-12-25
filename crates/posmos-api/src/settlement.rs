@@ -302,14 +302,16 @@ where
         deliveries,
         queue,
         atomic,
-        &payments,
+        &mut payments,
         cfg,
         true,
         false,
         false,
-        &rows,
+        &mut rows,
     )
     .await?;
+    rows = reload_rows(settlements, day, cfg).await?;
+    payments = reload_payments(scans, day).await?;
     apply_pass(
         scans,
         settlements,
@@ -317,17 +319,19 @@ where
         deliveries,
         queue,
         atomic,
-        &payments,
+        &mut payments,
         cfg,
         false,
         true,
         false,
-        &rows,
+        &mut rows,
     )
     .await?;
+    rows = reload_rows(settlements, day, cfg).await?;
+    payments = reload_payments(scans, day).await?;
 
     if complete {
-        let latest = scans.list_by_day(day).await?;
+        let latest = reload_payments(scans, day).await?;
         for scan in latest {
             if scan.check_status == CheckStatus::Confirmed
                 || scan.check_status == CheckStatus::Rejected
@@ -354,7 +358,7 @@ where
                     )
                     .await?;
                     rows = reload_rows(settlements, day, cfg).await?;
-                    payments = scans.list_by_day(day).await?;
+                    payments = reload_payments(scans, day).await?;
                 }
                 ScanFit::Review => {
                     mark_review(scans, atomic, &scan).await?;
@@ -371,11 +375,25 @@ where
                         None,
                     )
                     .await?;
+                    payments = reload_payments(scans, day).await?;
                 }
             }
         }
     }
     Ok(())
+}
+
+async fn reload_payments<S: ScanStore>(
+    scans: &S,
+    day: &str,
+) -> Result<Vec<ScanRecord>, StoreError> {
+    let mut payments = scans.list_by_day(day).await?;
+    payments.sort_by(|a, b| {
+        a.scanned_at
+            .cmp(&b.scanned_at)
+            .then(a.internal_id.cmp(&b.internal_id))
+    });
+    Ok(payments)
 }
 
 async fn reload_rows<T: SettlementStore>(
@@ -404,12 +422,12 @@ async fn apply_pass<S, T, C, D, Q, A>(
     deliveries: &D,
     queue: &Q,
     atomic: &A,
-    payments: &[ScanRecord],
+    payments: &mut Vec<ScanRecord>,
     cfg: &MatchConfig,
     exact_only: bool,
     allow_nearby: bool,
     allow_fail: bool,
-    rows: &[crate::models::SettlementRecord],
+    rows: &mut Vec<crate::models::SettlementRecord>,
 ) -> Result<(), StoreError>
 where
     S: ScanStore,
@@ -419,7 +437,8 @@ where
     Q: CallbackQueue,
     A: AtomicStore,
 {
-    for scan in payments {
+    let snapshot = payments.clone();
+    for scan in snapshot {
         let current = scans.get_by_dedup(&scan.dedup_key).await?;
         if current.check_status == CheckStatus::Confirmed
             || current.check_status == CheckStatus::Rejected
@@ -459,9 +478,39 @@ where
                     payments,
                 )
                 .await?;
+                refresh_view(scans, settlements, payments, rows, &current.dedup_key).await?;
             }
             ScanFit::Review if !exact_only => mark_review(scans, atomic, &current).await?,
             _ => {}
+        }
+    }
+    Ok(())
+}
+
+async fn refresh_view<S, T>(
+    scans: &S,
+    settlements: &T,
+    payments: &mut Vec<ScanRecord>,
+    rows: &mut Vec<crate::models::SettlementRecord>,
+    dedup_key: &str,
+) -> Result<(), StoreError>
+where
+    S: ScanStore,
+    T: SettlementStore,
+{
+    let latest = scans.get_by_dedup(dedup_key).await?;
+    if let Some(slot) = payments.iter_mut().find(|p| p.dedup_key == dedup_key) {
+        *slot = latest.clone();
+    } else {
+        payments.push(latest.clone());
+    }
+    if let Some(row_id) = latest.matched_row_id.as_deref() {
+        if let Ok(row) = settlements.get_row(row_id).await {
+            if let Some(slot) = rows.iter_mut().find(|r| r.row.source_row_id == row_id) {
+                *slot = row;
+            } else {
+                rows.push(row);
+            }
         }
     }
     Ok(())
@@ -499,7 +548,6 @@ where
             if next.check_status == CheckStatus::Confirmed {
                 return Ok(());
             }
-            let expected = next.event_seq;
             next.check_status = CheckStatus::Confirmed;
             next.confirmed_at = Some(Utc::now().to_rfc3339());
             next.failure_reason = None;
@@ -511,8 +559,7 @@ where
             next.tolerant_match = tolerant;
             next.settlement_rrn = row.map(|r| r.row.rrn.clone());
             let pending = pending_for(config, &next, PaymentStatus::Confirmed, None).await;
-            match atomic
-                .commit_payment(expected, &next, Some(&source_row_id), &pending)
+            match commit_with_retry(scans, atomic, scan, &next, Some(&source_row_id), &pending)
                 .await
             {
                 Ok(()) => {
@@ -533,27 +580,21 @@ where
                         return Ok(());
                     }
                     let owner = settlements
-                        .list_by_day(&scan.receipt_day)
-                        .await?
-                        .into_iter()
-                        .find(|r| r.row.source_row_id == source_row_id)
+                        .get_row(&source_row_id)
+                        .await
+                        .ok()
                         .and_then(|r| r.matched_internal_id);
                     if let Some(owner_id) = owner {
                         if let Ok(holder) = scans.get_by_internal_id(&owner_id).await {
                             if holder.check_status == CheckStatus::Confirmed {
                                 return fail_duplicate(
-                                    scans,
-                                    config,
-                                    deliveries,
-                                    queue,
-                                    atomic,
-                                    scan,
-                                    Some(holder.internal_id),
+                                    scans, config, deliveries, queue, atomic, scan, &holder,
                                 )
                                 .await;
                             }
                         }
                     }
+                    return Err(StoreError::Conflict);
                 }
                 Err(err) => return Err(err),
             }
@@ -578,16 +619,8 @@ where
             original_payment_id,
             ..
         } if allow_fail => {
-            fail_duplicate(
-                scans,
-                config,
-                deliveries,
-                queue,
-                atomic,
-                scan,
-                Some(original_payment_id),
-            )
-            .await?;
+            let original = scans.get_by_internal_id(&original_payment_id).await?;
+            fail_duplicate(scans, config, deliveries, queue, atomic, scan, &original).await?;
         }
         ScanFit::AmountMismatch { .. } | ScanFit::Duplicate { .. } => {}
         ScanFit::Review => mark_review(scans, atomic, scan).await?,
@@ -619,25 +652,78 @@ where
     if scan.check_status == CheckStatus::Failed && scan.failure_reason.as_deref() == Some(reason) {
         return Ok(());
     }
-    let mut next = scan.clone();
-    let expected = next.event_seq;
-    next.check_status = CheckStatus::Failed;
-    next.failure_reason = Some(reason.to_string());
-    next.settled_amount_cents = settled_amount_cents;
-    if reason != "duplicate" {
-        next.duplicate_of = None;
-    }
-    next.review = false;
-    next.event_seq = next.event_seq.saturating_add(1);
-    let pending = pending_for(config, &next, PaymentStatus::Failed, Some(reason)).await;
-    match atomic.commit_payment(expected, &next, None, &pending).await {
-        Ok(()) => enqueue_pending(deliveries, queue, &pending).await,
-        Err(StoreError::Conflict) => {
-            let _ = scans.get_by_dedup(&scan.dedup_key).await?;
-            Ok(())
+    let mut current = scan.clone();
+    for _ in 0..COMMIT_RETRY_LIMIT {
+        if current.check_status == CheckStatus::Confirmed
+            || current.check_status == CheckStatus::Rejected
+        {
+            return Ok(());
         }
-        Err(err) => Err(err),
+        if current.check_status == CheckStatus::Failed
+            && current.failure_reason.as_deref() == Some(reason)
+        {
+            return Ok(());
+        }
+        let mut next = current.clone();
+        next.check_status = CheckStatus::Failed;
+        next.failure_reason = Some(reason.to_string());
+        next.settled_amount_cents = settled_amount_cents;
+        if reason != "duplicate" {
+            next.duplicate_of = None;
+        }
+        next.review = false;
+        next.event_seq = current.event_seq.saturating_add(1);
+        let pending = pending_for(config, &next, PaymentStatus::Failed, Some(reason)).await;
+        match commit_with_retry(scans, atomic, &current, &next, None, &pending).await {
+            Ok(()) => return enqueue_pending(deliveries, queue, &pending).await,
+            Err(StoreError::Conflict) | Err(StoreError::Retryable) => {
+                current = scans.get_by_dedup(&scan.dedup_key).await?;
+            }
+            Err(err) => return Err(err),
+        }
     }
+    Err(StoreError::Conflict)
+}
+
+const COMMIT_RETRY_LIMIT: usize = 4;
+
+async fn commit_with_retry<S, A>(
+    scans: &S,
+    atomic: &A,
+    scan: &ScanRecord,
+    next: &ScanRecord,
+    claim_row_id: Option<&str>,
+    pending: &[crate::models::DeliveryRecord],
+) -> Result<(), StoreError>
+where
+    S: ScanStore,
+    A: AtomicStore,
+{
+    let mut last = StoreError::Retryable;
+    for _ in 0..COMMIT_RETRY_LIMIT {
+        match atomic
+            .commit_payment(scan.event_seq, next, claim_row_id, pending)
+            .await
+        {
+            Ok(()) => return Ok(()),
+            Err(StoreError::Retryable) => {
+                last = StoreError::Retryable;
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            Err(StoreError::Conflict) => {
+                let current = scans.get_by_dedup(&scan.dedup_key).await?;
+                if current.check_status == next.check_status
+                    && current.failure_reason == next.failure_reason
+                    && current.duplicate_of == next.duplicate_of
+                {
+                    return Ok(());
+                }
+                return Err(StoreError::Conflict);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(last)
 }
 
 async fn fail_duplicate<S, C, D, Q, A>(
@@ -647,7 +733,7 @@ async fn fail_duplicate<S, C, D, Q, A>(
     queue: &Q,
     atomic: &A,
     scan: &ScanRecord,
-    original: Option<String>,
+    original: &ScanRecord,
 ) -> Result<(), StoreError>
 where
     S: ScanStore,
@@ -659,34 +745,46 @@ where
     if scan.check_status == CheckStatus::Confirmed || scan.check_status == CheckStatus::Rejected {
         return Ok(());
     }
-    let original = original.filter(|id| !id.is_empty());
-    if let Some(id) = original.as_deref() {
-        match scans.get_by_internal_id(id).await {
-            Ok(holder) if holder.check_status == CheckStatus::Confirmed => {}
-            _ => return Ok(()),
-        }
-    } else {
+    let holder = scans.get_by_dedup(&original.dedup_key).await?;
+    if holder.check_status != CheckStatus::Confirmed {
         return Ok(());
     }
+    let original_id = holder.internal_id.clone();
     if scan.check_status == CheckStatus::Failed
         && scan.failure_reason.as_deref() == Some("duplicate")
-        && scan.duplicate_of == original
+        && scan.duplicate_of.as_deref() == Some(original_id.as_str())
     {
         return Ok(());
     }
-    let mut next = scan.clone();
-    let expected = next.event_seq;
-    next.check_status = CheckStatus::Failed;
-    next.failure_reason = Some("duplicate".into());
-    next.duplicate_of = original;
-    next.review = false;
-    next.event_seq = next.event_seq.saturating_add(1);
-    let pending = pending_for(config, &next, PaymentStatus::Failed, Some("duplicate")).await;
-    match atomic.commit_payment(expected, &next, None, &pending).await {
-        Ok(()) => enqueue_pending(deliveries, queue, &pending).await,
-        Err(StoreError::Conflict) => Ok(()),
-        Err(err) => Err(err),
+    let mut current = scan.clone();
+    for _ in 0..COMMIT_RETRY_LIMIT {
+        if current.check_status == CheckStatus::Confirmed
+            || current.check_status == CheckStatus::Rejected
+        {
+            return Ok(());
+        }
+        if current.check_status == CheckStatus::Failed
+            && current.failure_reason.as_deref() == Some("duplicate")
+            && current.duplicate_of.as_deref() == Some(original_id.as_str())
+        {
+            return Ok(());
+        }
+        let mut next = current.clone();
+        next.check_status = CheckStatus::Failed;
+        next.failure_reason = Some("duplicate".into());
+        next.duplicate_of = Some(original_id.clone());
+        next.review = false;
+        next.event_seq = current.event_seq.saturating_add(1);
+        let pending = pending_for(config, &next, PaymentStatus::Failed, Some("duplicate")).await;
+        match commit_with_retry(scans, atomic, &current, &next, None, &pending).await {
+            Ok(()) => return enqueue_pending(deliveries, queue, &pending).await,
+            Err(StoreError::Conflict) | Err(StoreError::Retryable) => {
+                current = scans.get_by_dedup(&scan.dedup_key).await?;
+            }
+            Err(err) => return Err(err),
+        }
     }
+    Err(StoreError::Conflict)
 }
 
 async fn mark_review<S, A>(scans: &S, atomic: &A, scan: &ScanRecord) -> Result<(), StoreError>
@@ -756,6 +854,7 @@ async fn pending_for<C: ConfigStore>(
             created_at: now,
             lease_until: 0,
             queued: false,
+            queued_until: 0,
         })
         .collect()
 }
@@ -819,16 +918,7 @@ where
             &crate::reconcile::MatchConfig::default(),
         ) || scan.matched_row_id == original.matched_row_id
         {
-            fail_duplicate(
-                scans,
-                config,
-                deliveries,
-                queue,
-                atomic,
-                &scan,
-                Some(original.internal_id.clone()),
-            )
-            .await?;
+            fail_duplicate(scans, config, deliveries, queue, atomic, &scan, original).await?;
         }
     }
     let _ = settlements;
@@ -844,6 +934,7 @@ pub async fn settle_review<S, T, C, D, Q, A>(
     atomic: &A,
     payment_id: &str,
     confirm: bool,
+    row_id: Option<&str>,
 ) -> Result<(), StoreError>
 where
     S: ScanStore,
@@ -861,37 +952,42 @@ where
         return Err(StoreError::Conflict);
     }
     if confirm {
-        let rows = settlements
-            .list_by_terminal_rrn(&scan.terminal_id, &scan.rrn)
-            .await?;
-        let row = rows.into_iter().find(|r| {
-            r.matched_internal_id
-                .as_deref()
-                .map(|id| id == scan.internal_id)
-                .unwrap_or(true)
-                && r.row.amount_cents == scan.amount_cents
-                && r.row.direction == "credit"
-        });
-        let Some(row) = row else {
+        let Some(row_id) = row_id.filter(|id| !id.is_empty()) else {
             return Err(StoreError::Conflict);
         };
+        let row = settlements.get_row(row_id).await?;
+        if row.row.terminal_id != scan.terminal_id
+            || row.row.amount_cents != scan.amount_cents
+            || row.row.direction != "credit"
+        {
+            return Err(StoreError::Conflict);
+        }
         if let Some(owner) = &row.matched_internal_id {
             if owner != &scan.internal_id {
                 return Err(StoreError::Conflict);
             }
         }
         let mut next = scan.clone();
-        let expected = next.event_seq;
         next.check_status = CheckStatus::Confirmed;
         next.confirmed_at = Some(Utc::now().to_rfc3339());
+        next.failure_reason = None;
+        next.settled_amount_cents = None;
+        next.duplicate_of = None;
         next.review = false;
         next.event_seq = next.event_seq.saturating_add(1);
         next.matched_row_id = Some(row.row.source_row_id.clone());
         let pending = pending_for(config, &next, PaymentStatus::Confirmed, None).await;
-        atomic
-            .commit_payment(expected, &next, Some(&row.row.source_row_id), &pending)
-            .await?;
-        enqueue_pending(deliveries, queue, &pending).await
+        commit_with_retry(
+            scans,
+            atomic,
+            &scan,
+            &next,
+            Some(&row.row.source_row_id),
+            &pending,
+        )
+        .await?;
+        enqueue_pending(deliveries, queue, &pending).await?;
+        reevaluate_duplicates(scans, settlements, config, deliveries, queue, atomic, &next).await
     } else {
         fail_scan(
             scans,

@@ -142,16 +142,27 @@ fn overtaken_callback_is_skipped() {
         created_at: 0,
         lease_until: 0,
         queued: false,
+        queued_until: 0,
     };
     assert!(posmos_callback_worker::callback_overtaken(
         std::slice::from_ref(&newer),
-        "vendor-demo-a",
+        "callback",
         "loaded#-#1",
         1
     ));
     assert!(!posmos_callback_worker::callback_overtaken(
         &[],
-        "vendor-demo-a",
+        "callback",
+        "loaded#-#1",
+        1
+    ));
+    let other_method = posmos_api::models::DeliveryRecord {
+        method_id: "other".into(),
+        ..newer.clone()
+    };
+    assert!(!posmos_callback_worker::callback_overtaken(
+        std::slice::from_ref(&other_method),
+        "callback",
         "loaded#-#1",
         1
     ));
@@ -190,6 +201,103 @@ fn callback_timeout_lease_and_visibility_fit() {
     ));
 }
 
+#[tokio::test]
+async fn local_receiver_loaded_fails_while_confirmed_succeeds() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let received = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+    let seen = received.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let seen = seen.clone();
+            tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut buf = vec![0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let body = req.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
+                seen.lock().await.push(body.clone());
+                let status = if body.contains("\"status\":\"loaded\"") {
+                    "HTTP/1.1 500 ERR\r\ncontent-length: 0\r\n\r\n"
+                } else {
+                    "HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n"
+                };
+                let _ = socket.write_all(status.as_bytes()).await;
+            });
+        }
+    });
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(2))
+        .build()
+        .unwrap();
+    let loaded = webhook_payload(&scan(), "loaded").unwrap();
+    let loaded_resp = client
+        .post(format!("http://{addr}/hook"))
+        .body(loaded)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(loaded_resp.status().as_u16(), 500);
+    let mut confirmed = scan();
+    confirmed.check_status = CheckStatus::Confirmed;
+    confirmed.confirmed_at = Some("2026-12-21T10:15:32Z".into());
+    confirmed.event_seq = 2;
+    let confirmed_body = webhook_payload(&confirmed, "confirmed").unwrap();
+    let confirmed_resp = client
+        .post(format!("http://{addr}/hook"))
+        .body(confirmed_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(confirmed_resp.status().as_u16(), 200);
+    let bodies = received.lock().await;
+    assert!(bodies.iter().any(|b| b.contains("\"status\":\"loaded\"")));
+    assert!(bodies
+        .iter()
+        .any(|b| b.contains("\"status\":\"confirmed\"")));
+}
+
+#[tokio::test]
+async fn local_receiver_never_sees_another_vendors_duplicate_of() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let received = std::sync::Arc::new(tokio::sync::Mutex::new(String::new()));
+    let seen = received.clone();
+    tokio::spawn(async move {
+        let Ok((mut socket, _)) = listener.accept().await else {
+            return;
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut buf = vec![0u8; 4096];
+        let n = socket.read(&mut buf).await.unwrap_or(0);
+        let req = String::from_utf8_lossy(&buf[..n]).to_string();
+        *seen.lock().await = req.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
+        let _ = socket
+            .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")
+            .await;
+    });
+    let mut record = scan();
+    record.check_status = CheckStatus::Failed;
+    record.failure_reason = Some("duplicate".into());
+    record.duplicate_of = Some("2f67e198-6734-4764-886a-0ef81c3f7bdc".into());
+    posmos_callback_worker::hide_foreign_duplicate(&mut record, false);
+    let body = webhook_payload(&record, "failed").unwrap();
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("http://{addr}/hook"))
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    let sent = received.lock().await.clone();
+    assert!(!sent.contains("2f67e198-6734-4764-886a-0ef81c3f7bdc"));
+    assert!(!sent.contains("duplicate_of"));
+}
+
 #[test]
 fn retry_window_is_twenty_four_hours() {
     let mut record = posmos_api::models::DeliveryRecord {
@@ -210,6 +318,7 @@ fn retry_window_is_twenty_four_hours() {
         created_at: 1_000,
         lease_until: 0,
         queued: false,
+        queued_until: 0,
     };
     assert!(!posmos_callback_worker::retry_window_exhausted(
         &record,

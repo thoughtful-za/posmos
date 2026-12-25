@@ -218,6 +218,9 @@ where
         if validate_receipt(&receipt).is_err() {
             return rejected(None);
         }
+        if !crate::models::receipt_time_parseable(&receipt.date_time) {
+            return rejected(Some("invalid_date_time"));
+        }
 
         let age_limit = access.max_receipt_age_hours(flags.max_receipt_age_hours);
         let too_old = receipt_too_old(&receipt.date_time, age_limit);
@@ -690,6 +693,7 @@ where
                 created_at: now,
                 lease_until: 0,
                 queued: false,
+                queued_until: 0,
             })
             .collect()
     }
@@ -699,7 +703,9 @@ where
             return;
         };
         for record in records {
-            if record.state == DeliveryState::Pending && !record.queued {
+            if record.state == DeliveryState::Pending
+                && !record.queue_hold_active(Utc::now().timestamp())
+            {
                 self.enqueue_delivery(&record).await;
             }
         }
@@ -710,7 +716,9 @@ where
             return;
         };
         for record in records {
-            if record.state == DeliveryState::Pending && !record.queued {
+            if record.state == DeliveryState::Pending
+                && !record.queue_hold_active(Utc::now().timestamp())
+            {
                 self.enqueue_delivery(&record).await;
             }
         }
@@ -945,7 +953,17 @@ where
                     amount: amount_from_cents(scan.amount_cents),
                     currency: scan.currency,
                     terminal_id: scan.terminal_id,
-                    paid_at: crate::models::paid_at_from_receipt(&scan.date_time),
+                    paid_at: match crate::models::paid_at_from_receipt(&scan.date_time) {
+                        Some(paid_at) => paid_at,
+                        None => {
+                            tracing::error!(
+                                payment_id = %scan.internal_id,
+                                reason = "unparseable_receipt_time",
+                                "check held for internal review"
+                            );
+                            return check_unavailable();
+                        }
+                    },
                     scanned_at: rfc3339_to_sast(&scan.scanned_at),
                     confirmed_at: scan.confirmed_at.as_deref().map(rfc3339_to_sast),
                     failure_reason: if scan.check_status == CheckStatus::Failed {

@@ -22,7 +22,7 @@ pub struct MemoryBackend {
     pub terminals: HashMap<String, TerminalRecord>,
     pub vendors: Mutex<HashMap<String, VendorRecord>>,
     pub vendor_keys: HashMap<String, Vec<VendorKey>>,
-    pub extra_methods: HashMap<String, Vec<DeliveryMethod>>,
+    pub extra_methods: Mutex<HashMap<String, Vec<DeliveryMethod>>>,
     pub allow_list: Mutex<AllowListSnapshot>,
     scans: Mutex<HashMap<String, ScanRecord>>,
     deliveries: Mutex<HashMap<String, DeliveryRecord>>,
@@ -34,6 +34,7 @@ pub struct MemoryBackend {
     callbacks: Mutex<Vec<CallbackMessage>>,
     pub fail_enqueue: Mutex<bool>,
     pub fail_limits: Mutex<bool>,
+    pub fail_commit: Mutex<u32>,
 }
 
 impl MemoryBackend {
@@ -81,7 +82,7 @@ impl MemoryBackend {
             terminals,
             vendors: Mutex::new(vendors),
             vendor_keys: HashMap::new(),
-            extra_methods: HashMap::new(),
+            extra_methods: Mutex::new(HashMap::new()),
             allow_list: Mutex::new(AllowListSnapshot::default()),
             scans: Mutex::new(HashMap::new()),
             deliveries: Mutex::new(HashMap::new()),
@@ -93,6 +94,7 @@ impl MemoryBackend {
             callbacks: Mutex::new(Vec::new()),
             fail_enqueue: Mutex::new(false),
             fail_limits: Mutex::new(false),
+            fail_commit: Mutex::new(0),
         }
     }
 
@@ -206,6 +208,8 @@ impl ConfigStore for MemoryBackend {
     async fn methods(&self, vendor_id: &str) -> Result<Vec<DeliveryMethod>, StoreError> {
         let mut methods = self
             .extra_methods
+            .lock()
+            .map_err(|_| StoreError::Backend)?
             .get(vendor_id)
             .cloned()
             .unwrap_or_default();
@@ -352,11 +356,13 @@ impl ScanStore for MemoryBackend {
         next.masked_pan_last4 = current.masked_pan_last4;
         next.tsn = current.tsn;
         next.video_object_key = current.video_object_key;
-        if next.duplicate_of.is_none() {
-            next.duplicate_of = current.duplicate_of;
-        }
         if next.later_reading_json.is_none() {
             next.later_reading_json = current.later_reading_json;
+        }
+        if next.check_status == CheckStatus::Confirmed {
+            next.failure_reason = None;
+            next.settled_amount_cents = None;
+            next.duplicate_of = None;
         }
         scans.insert(record.dedup_key.clone(), next);
         Ok(())
@@ -426,6 +432,8 @@ impl DeliveryStore for MemoryBackend {
         let mut map = self.deliveries.lock().map_err(|_| StoreError::Backend)?;
         if let Some(record) = map.get_mut(&delivery_key(internal_id, method_id, status)) {
             record.queued = true;
+            record.queued_until =
+                chrono::Utc::now().timestamp() + crate::models::DELIVERY_QUEUE_HOLD_SECS;
         }
         Ok(())
     }
@@ -440,7 +448,7 @@ impl DeliveryStore for MemoryBackend {
                 d.state == crate::models::DeliveryState::Pending
                     && d.next_attempt_at <= now_unix
                     && d.lease_until <= now_unix
-                    && !d.queued
+                    && !d.queue_hold_active(now_unix)
             })
             .cloned()
             .collect())
@@ -463,6 +471,7 @@ impl DeliveryStore for MemoryBackend {
         }
         record.lease_until = lease_until;
         record.queued = false;
+        record.queued_until = 0;
         Ok(true)
     }
 
@@ -555,6 +564,15 @@ impl SettlementStore for MemoryBackend {
             .filter(|r| r.row.settlement_date == day)
             .cloned()
             .collect())
+    }
+
+    async fn get_row(&self, source_row_id: &str) -> Result<SettlementRecord, StoreError> {
+        self.settlements
+            .lock()
+            .map_err(|_| StoreError::Backend)?
+            .get(source_row_id)
+            .cloned()
+            .ok_or(StoreError::NotFound)
     }
 
     async fn claim_row(&self, source_row_id: &str, internal_id: &str) -> Result<bool, StoreError> {
@@ -699,7 +717,21 @@ impl AtomicStore for MemoryBackend {
         claim_row_id: Option<&str>,
         deliveries: &[DeliveryRecord],
     ) -> Result<(), StoreError> {
+        {
+            let mut left = self.fail_commit.lock().map_err(|_| StoreError::Backend)?;
+            if *left > 0 {
+                *left -= 1;
+                return Err(StoreError::Retryable);
+            }
+        }
+        let items = 1 + usize::from(claim_row_id.is_some()) + deliveries.len();
+        if items > crate::models::DYNAMO_TRANSACT_LIMIT {
+            return Err(StoreError::Backend);
+        }
         if let Some(row_id) = claim_row_id {
+            if SettlementStore::get_row(self, row_id).await.is_err() {
+                return Err(StoreError::Conflict);
+            }
             if !SettlementStore::claim_row(self, row_id, &next.internal_id).await? {
                 return Err(StoreError::Conflict);
             }

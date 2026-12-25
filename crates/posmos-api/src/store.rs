@@ -14,6 +14,8 @@ pub enum StoreError {
     Conflict,
     #[error("backend error")]
     Backend,
+    #[error("retryable")]
+    Retryable,
 }
 
 #[async_trait]
@@ -90,6 +92,7 @@ pub trait SettlementStore: Send + Sync {
     ) -> Result<(), StoreError>;
     async fn record_mismatch(&self, mismatch: MismatchRecord) -> Result<(), StoreError>;
     async fn list_by_day(&self, day: &str) -> Result<Vec<SettlementRecord>, StoreError>;
+    async fn get_row(&self, source_row_id: &str) -> Result<SettlementRecord, StoreError>;
     async fn claim_row(&self, source_row_id: &str, internal_id: &str) -> Result<bool, StoreError>;
     async fn get_day(&self, day: &str) -> Result<Option<SettlementDay>, StoreError>;
     async fn save_day(&self, day: &SettlementDay) -> Result<(), StoreError>;

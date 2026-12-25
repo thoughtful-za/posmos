@@ -78,6 +78,10 @@ async fn settle_review_cmd(args: &[String]) -> Result<(), String> {
         "failed" => false,
         _ => return Err("--as must be confirmed or failed".into()),
     };
+    let row_id = flag(args, "--row-id");
+    if confirm && row_id.as_deref().unwrap_or("").is_empty() {
+        return Err("--row-id is required when confirming a review".into());
+    }
     let config_table =
         env::var("CONFIG_TABLE").map_err(|_| "CONFIG_TABLE is required".to_string())?;
     let scans_table = env::var("SCANS_TABLE").map_err(|_| "SCANS_TABLE is required".to_string())?;
@@ -104,6 +108,7 @@ async fn settle_review_cmd(args: &[String]) -> Result<(), String> {
         ),
         &payment_id,
         confirm,
+        row_id.as_deref(),
     )
     .await
     .map_err(|_| "could not settle review payment".to_string())?;

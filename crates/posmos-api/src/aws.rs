@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
+use chrono::Utc;
+
 use async_trait::async_trait;
 use aws_sdk_dynamodb::types::AttributeValue;
 use aws_sdk_dynamodb::Client as DynamoClient;
@@ -341,6 +343,7 @@ impl ScanStore for AwsScanStore {
             .get_item()
             .table_name(&self.table)
             .key("dedup_key", AttributeValue::S(dedup_key.to_string()))
+            .consistent_read(true)
             .send()
             .await
             .map_err(|_| StoreError::Backend)?;
@@ -358,12 +361,8 @@ impl ScanStore for AwsScanStore {
         )
         .await?;
         let item = items.into_iter().next().ok_or(StoreError::NotFound)?;
-        if item.contains_key("terminal_id") {
-            scan_from_item(&item)
-        } else {
-            let dedup = str_attr(&item, "dedup_key").ok_or(StoreError::Backend)?;
-            self.get_by_dedup(&dedup).await
-        }
+        let dedup = str_attr(&item, "dedup_key").ok_or(StoreError::Backend)?;
+        self.get_by_dedup(&dedup).await
     }
 
     async fn promote_rejected(&self, record: ScanRecord) -> Result<ScanRecord, StoreError> {
@@ -505,6 +504,20 @@ impl ScanStore for AwsScanStore {
             update.push_str(", later_reading_json = :later");
             req = req.expression_attribute_values(":later", AttributeValue::S(later.clone()));
         }
+        let mut remove = Vec::new();
+        if record.failure_reason.is_none() {
+            remove.push("failure_reason");
+        }
+        if record.settled_amount_cents.is_none() {
+            remove.push("settled_amount_cents");
+        }
+        if record.duplicate_of.is_none() {
+            remove.push("duplicate_of");
+        }
+        if !remove.is_empty() {
+            update.push_str(" REMOVE ");
+            update.push_str(&remove.join(", "));
+        }
         let result = req
             .update_expression(update)
             .condition_expression(
@@ -567,9 +580,7 @@ async fn scans_from_index_items(
 ) -> Result<Vec<ScanRecord>, StoreError> {
     let mut scans = Vec::new();
     for item in items {
-        if item.contains_key("terminal_id") && item.contains_key("internal_id") {
-            scans.push(scan_from_item(&item)?);
-        } else if let Some(dedup) = str_attr(&item, "dedup_key") {
+        if let Some(dedup) = str_attr(&item, "dedup_key") {
             scans.push(store.get_by_dedup(&dedup).await?);
         }
     }
@@ -718,7 +729,7 @@ impl SettlementStore for AwsSettlementStore {
             ],
         )
         .await?;
-        items.iter().map(settlement_from_item).collect()
+        settlements_from_index_items(self, items).await
     }
 
     async fn mark_matched(&self, source_row_id: &str, internal_id: &str) -> Result<(), StoreError> {
@@ -777,15 +788,31 @@ impl SettlementStore for AwsSettlementStore {
             vec![(":d", AttributeValue::S(day.to_string()))],
         )
         .await?;
-        items
-            .iter()
+        let items: Vec<_> = items
+            .into_iter()
             .filter(|item| {
                 str_attr(item, "source_row_id")
                     .map(|id| !id.starts_with("DAY#"))
                     .unwrap_or(true)
             })
-            .map(settlement_from_item)
-            .collect()
+            .collect();
+        settlements_from_index_items(self, items).await
+    }
+
+    async fn get_row(&self, source_row_id: &str) -> Result<SettlementRecord, StoreError> {
+        let out = self
+            .client
+            .get_item()
+            .table_name(&self.table)
+            .key(
+                "source_row_id",
+                AttributeValue::S(source_row_id.to_string()),
+            )
+            .consistent_read(true)
+            .send()
+            .await
+            .map_err(|_| StoreError::Backend)?;
+        settlement_from_item(&out.item.ok_or(StoreError::NotFound)?)
     }
 
     async fn claim_row(&self, source_row_id: &str, internal_id: &str) -> Result<bool, StoreError> {
@@ -799,7 +826,7 @@ impl SettlementStore for AwsSettlementStore {
             )
             .update_expression("SET matched_internal_id = :id")
             .condition_expression(
-                "attribute_not_exists(matched_internal_id) OR matched_internal_id = :id",
+                "attribute_exists(source_row_id) AND (attribute_not_exists(matched_internal_id) OR matched_internal_id = :id)",
             )
             .expression_attribute_values(":id", AttributeValue::S(internal_id.to_string()))
             .send()
@@ -825,6 +852,7 @@ impl SettlementStore for AwsSettlementStore {
             .get_item()
             .table_name(&self.table)
             .key("source_row_id", AttributeValue::S(format!("DAY#{day}")))
+            .consistent_read(true)
             .send()
             .await
             .map_err(|_| StoreError::Backend)?;
@@ -902,6 +930,22 @@ impl SettlementStore for AwsSettlementStore {
     }
 }
 
+async fn settlements_from_index_items(
+    store: &AwsSettlementStore,
+    items: Vec<HashMap<String, AttributeValue>>,
+) -> Result<Vec<SettlementRecord>, StoreError> {
+    let mut rows = Vec::new();
+    for item in items {
+        if let Some(id) = str_attr(&item, "source_row_id") {
+            if id.starts_with("DAY#") {
+                continue;
+            }
+            rows.push(store.get_row(&id).await?);
+        }
+    }
+    Ok(rows)
+}
+
 fn settlement_from_item(
     item: &HashMap<String, AttributeValue>,
 ) -> Result<SettlementRecord, StoreError> {
@@ -966,6 +1010,7 @@ impl DeliveryStore for AwsDeliveryStore {
                 )
                 .item("lease_until", AttributeValue::N("0".into()))
                 .item("queued", AttributeValue::Bool(false))
+                .item("queued_until", AttributeValue::N("0".into()))
                 .condition_expression("attribute_not_exists(internal_id)")
                 .send()
                 .await;
@@ -1022,6 +1067,7 @@ impl DeliveryStore for AwsDeliveryStore {
                 "method_status",
                 AttributeValue::S(delivery_sk(method_id, status)),
             )
+            .consistent_read(true)
             .send()
             .await
             .map_err(|_| StoreError::Backend)?;
@@ -1042,8 +1088,14 @@ impl DeliveryStore for AwsDeliveryStore {
                 "method_status",
                 AttributeValue::S(delivery_sk(method_id, status)),
             )
-            .update_expression("SET queued = :q")
+            .update_expression("SET queued = :q, queued_until = :until")
             .expression_attribute_values(":q", AttributeValue::Bool(true))
+            .expression_attribute_values(
+                ":until",
+                AttributeValue::N(
+                    (Utc::now().timestamp() + crate::models::DELIVERY_QUEUE_HOLD_SECS).to_string(),
+                ),
+            )
             .send()
             .await
             .map_err(|_| StoreError::Backend)?;
@@ -1079,7 +1131,11 @@ impl DeliveryStore for AwsDeliveryStore {
                 "lease_until",
                 AttributeValue::N(record.lease_until.to_string()),
             )
-            .item("queued", AttributeValue::Bool(record.queued));
+            .item("queued", AttributeValue::Bool(record.queued))
+            .item(
+                "queued_until",
+                AttributeValue::N(record.queued_until.to_string()),
+            );
         if let Some(code) = record.last_http_status {
             req = req.item("last_http_status", AttributeValue::N(code.to_string()));
         }
@@ -1140,7 +1196,7 @@ impl DeliveryStore for AwsDeliveryStore {
         }
         Ok(records
             .into_iter()
-            .filter(|d| d.lease_until <= now_unix && !d.queued)
+            .filter(|d| d.lease_until <= now_unix && !d.queue_hold_active(now_unix))
             .collect())
     }
 
@@ -1161,13 +1217,14 @@ impl DeliveryStore for AwsDeliveryStore {
                 "method_status",
                 AttributeValue::S(delivery_sk(method_id, status)),
             )
-            .update_expression("SET lease_until = :until, queued = :q")
+            .update_expression("SET lease_until = :until, queued = :q, queued_until = :zero")
             .condition_expression(
                 "#st = :pending AND (attribute_not_exists(lease_until) OR lease_until <= :now)",
             )
             .expression_attribute_names("#st", "state")
             .expression_attribute_values(":until", AttributeValue::N(lease_until.to_string()))
             .expression_attribute_values(":q", AttributeValue::Bool(false))
+            .expression_attribute_values(":zero", AttributeValue::N("0".into()))
             .expression_attribute_values(":pending", AttributeValue::S("pending".into()))
             .expression_attribute_values(":now", AttributeValue::N(now_unix.to_string()))
             .send()
@@ -1209,6 +1266,7 @@ fn delivery_from_item(
         created_at: num_attr(item, "created_at").unwrap_or(0),
         lease_until: num_attr(item, "lease_until").unwrap_or(0),
         queued: bool_attr(item, "queued").unwrap_or(false),
+        queued_until: num_attr(item, "queued_until").unwrap_or(0),
     })
 }
 
@@ -1661,6 +1719,7 @@ fn delivery_item(record: &DeliveryRecord) -> HashMap<String, AttributeValue> {
     );
     item.insert("lease_until".into(), AttributeValue::N("0".into()));
     item.insert("queued".into(), AttributeValue::Bool(false));
+    item.insert("queued_until".into(), AttributeValue::N("0".into()));
     item
 }
 
@@ -1671,6 +1730,9 @@ impl AtomicStore for AwsAtomicStore {
         record: ScanRecord,
         deliveries: &[DeliveryRecord],
     ) -> Result<ScanInsert, StoreError> {
+        if 1 + deliveries.len() > crate::models::DYNAMO_TRANSACT_LIMIT {
+            return Err(StoreError::Backend);
+        }
         let mut tx = self.client.transact_write_items().transact_items(
             aws_sdk_dynamodb::types::TransactWriteItem::builder()
                 .put(
@@ -1716,6 +1778,10 @@ impl AtomicStore for AwsAtomicStore {
         claim_row_id: Option<&str>,
         deliveries: &[DeliveryRecord],
     ) -> Result<(), StoreError> {
+        let items = 1 + usize::from(claim_row_id.is_some()) + deliveries.len();
+        if items > crate::models::DYNAMO_TRANSACT_LIMIT {
+            return Err(StoreError::Backend);
+        }
         let mut update = String::from(
             "SET check_status = :status, event_seq = :seq, review = :review, tolerant_match = :tol",
         );
@@ -1757,6 +1823,20 @@ impl AtomicStore for AwsAtomicStore {
             update.push_str(", duplicate_of = :dup");
             values.insert(":dup".into(), AttributeValue::S(dup.clone()));
         }
+        let mut remove = Vec::new();
+        if next.failure_reason.is_none() {
+            remove.push("failure_reason");
+        }
+        if next.settled_amount_cents.is_none() {
+            remove.push("settled_amount_cents");
+        }
+        if next.duplicate_of.is_none() {
+            remove.push("duplicate_of");
+        }
+        if !remove.is_empty() {
+            update.push_str(" REMOVE ");
+            update.push_str(&remove.join(", "));
+        }
         let mut tx = self.client.transact_write_items().transact_items(
             aws_sdk_dynamodb::types::TransactWriteItem::builder()
                 .update(
@@ -1784,7 +1864,7 @@ impl AtomicStore for AwsAtomicStore {
                             .key("source_row_id", AttributeValue::S(row_id.to_string()))
                             .update_expression("SET matched_internal_id = :id")
                             .condition_expression(
-                                "attribute_not_exists(matched_internal_id) OR matched_internal_id = :id",
+                                "attribute_exists(source_row_id) AND (attribute_not_exists(matched_internal_id) OR matched_internal_id = :id)",
                             )
                             .set_expression_attribute_values(Some(claim_values))
                             .build()
@@ -1807,7 +1887,48 @@ impl AtomicStore for AwsAtomicStore {
                     .build(),
             );
         }
-        tx.send().await.map_err(|_| StoreError::Conflict)?;
-        Ok(())
+        match tx.send().await {
+            Ok(_) => Ok(()),
+            Err(err) => Err(classify_transact_error(err)),
+        }
+    }
+}
+
+fn classify_transact_error(
+    err: aws_sdk_dynamodb::error::SdkError<
+        aws_sdk_dynamodb::operation::transact_write_items::TransactWriteItemsError,
+    >,
+) -> StoreError {
+    if !matches!(err, aws_sdk_dynamodb::error::SdkError::ServiceError(_)) {
+        return StoreError::Retryable;
+    }
+    match err.into_service_error() {
+            aws_sdk_dynamodb::operation::transact_write_items::TransactWriteItemsError::TransactionCanceledException(ex) => {
+                let reasons = ex.cancellation_reasons();
+                if reasons
+                    .iter()
+                    .any(|reason| reason.code() == Some("ConditionalCheckFailed"))
+                {
+                    StoreError::Conflict
+                } else if reasons.iter().any(|reason| {
+                    matches!(
+                        reason.code(),
+                        Some("TransactionConflict")
+                            | Some("ThrottlingError")
+                            | Some("ProvisionedThroughputExceeded")
+                    )
+                }) {
+                    StoreError::Retryable
+                } else {
+                    StoreError::Backend
+                }
+            }
+            aws_sdk_dynamodb::operation::transact_write_items::TransactWriteItemsError::ThrottlingException(_)
+            | aws_sdk_dynamodb::operation::transact_write_items::TransactWriteItemsError::ProvisionedThroughputExceededException(_)
+            | aws_sdk_dynamodb::operation::transact_write_items::TransactWriteItemsError::RequestLimitExceeded(_)
+            | aws_sdk_dynamodb::operation::transact_write_items::TransactWriteItemsError::InternalServerError(_) => {
+                StoreError::Retryable
+            }
+            _ => StoreError::Backend,
     }
 }

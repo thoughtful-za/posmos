@@ -56,13 +56,16 @@ pub const CALLBACK_LAMBDA_TIMEOUT_SECS: u64 = 30;
 pub const CALLBACK_BATCH_SIZE: u32 = 1;
 pub const CALLBACK_VISIBILITY_TIMEOUT_SECS: u64 = 60;
 
-pub fn webhook_payload(scan: &ScanRecord, status: &str) -> Result<Vec<u8>, serde_json::Error> {
+pub fn webhook_payload(scan: &ScanRecord, status: &str) -> Result<Vec<u8>, String> {
+    let Some(paid_at) = posmos_api::models::paid_at_from_receipt(&scan.date_time) else {
+        return Err("unparseable receipt time".into());
+    };
     let mut value = serde_json::json!({
         "payment_id": scan.internal_id,
         "amount_cents": scan.amount_cents,
         "currency": scan.currency,
         "terminal_id": scan.terminal_id,
-        "paid_at": posmos_api::models::paid_at_from_receipt(&scan.date_time),
+        "paid_at": paid_at,
         "scanned_at": scan.scanned_at,
         "status": status,
     });
@@ -87,7 +90,7 @@ pub fn webhook_payload(scan: &ScanRecord, status: &str) -> Result<Vec<u8>, serde
             }
         }
     }
-    serde_json::to_vec(&value)
+    serde_json::to_vec(&value).map_err(|err| err.to_string())
 }
 
 /// Old queue bodies carried receipt fields and no delivery key.
@@ -100,12 +103,12 @@ pub fn is_legacy_queue_message(body: &str) -> bool {
         && value.get("status").is_none()
 }
 
-/// Skip an older queued status only when this vendor already has a newer
-/// delivery for the same payment. A vendor that wants only loaded still
+/// Skip an older queued status only when this same method already has a newer
+/// delivery for the same payment. A method that wants only loaded still
 /// receives loaded after the payment is confirmed.
 pub fn callback_overtaken(
     deliveries: &[DeliveryRecord],
-    vendor_id: &str,
+    method_id: &str,
     queued_status: &str,
     queued_seq: u64,
 ) -> bool {
@@ -113,7 +116,7 @@ pub fn callback_overtaken(
         return false;
     }
     deliveries.iter().any(|record| {
-        if record.vendor_id != vendor_id {
+        if record.method_id != method_id {
             return false;
         }
         let (_status, _reason, seq) = parse_delivery_status(&record.status);
@@ -161,9 +164,19 @@ pub fn retry_window_exhausted(record: &DeliveryRecord, now: i64) -> bool {
     }
 }
 
+/// Hide `duplicate_of` unless both terminals belong to the receiving vendor.
+pub fn hide_foreign_duplicate(scan: &mut ScanRecord, visible: bool) {
+    if scan.failure_reason.as_deref() == Some("duplicate") && !visible {
+        scan.duplicate_of = None;
+    }
+}
+
 pub fn should_skip_send(record: &DeliveryRecord) -> bool {
     matches!(
         record.state,
-        DeliveryState::Delivered | DeliveryState::Failed | DeliveryState::Skipped
+        DeliveryState::Delivered
+            | DeliveryState::Failed
+            | DeliveryState::Skipped
+            | DeliveryState::Review
     )
 }

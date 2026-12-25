@@ -7,15 +7,16 @@ use posmos_api::models::{
 use posmos_api::schema::{DELIVERIES_TABLE, SCANS_TABLE, SETTLEMENT_TABLE};
 use posmos_api::store::{DeliveryStore, ScanStore, SettlementStore};
 
-async fn client() -> Option<aws_sdk_dynamodb::Client> {
-    let endpoint = std::env::var("DYNAMODB_ENDPOINT").ok()?;
+async fn client() -> aws_sdk_dynamodb::Client {
+    let endpoint = std::env::var("DYNAMODB_ENDPOINT")
+        .expect("DYNAMODB_ENDPOINT is required; DynamoDB Local tests must not skip");
     let conf = aws_sdk_dynamodb::Config::builder()
         .behavior_version_latest()
         .region(Region::new("af-south-1"))
         .endpoint_url(endpoint)
         .credentials_provider(Credentials::new("local", "local", None, None, "test"))
         .build();
-    Some(aws_sdk_dynamodb::Client::from_conf(conf))
+    aws_sdk_dynamodb::Client::from_conf(conf)
 }
 
 fn sample_scan() -> ScanRecord {
@@ -58,9 +59,7 @@ fn sample_scan() -> ScanRecord {
 
 #[tokio::test]
 async fn dynamo_store_keeps_fields_and_lists_due_deliveries() {
-    let Some(client) = client().await else {
-        return;
-    };
+    let client = client().await;
     let prefix = format!("t{}", chrono::Utc::now().timestamp_millis());
     create_tables(&client, &prefix).await.unwrap();
     let scans = AwsScanStore::new(client.clone(), table_name(&prefix, SCANS_TABLE));
@@ -111,6 +110,7 @@ async fn dynamo_store_keeps_fields_and_lists_due_deliveries() {
         created_at: 10,
         lease_until: 0,
         queued: false,
+        queued_until: 0,
     };
     deliveries
         .put_pending(std::slice::from_ref(&delivery))
@@ -150,9 +150,7 @@ async fn dynamo_store_keeps_fields_and_lists_due_deliveries() {
 
 #[tokio::test]
 async fn dynamo_legacy_scan_without_event_seq_can_be_updated() {
-    let Some(client) = client().await else {
-        return;
-    };
+    let client = client().await;
     let prefix = format!("L{}", chrono::Utc::now().timestamp_millis());
     create_tables(&client, &prefix).await.unwrap();
     let table = table_name(&prefix, SCANS_TABLE);

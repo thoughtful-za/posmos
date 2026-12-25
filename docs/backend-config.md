@@ -22,6 +22,16 @@ own server and have that server call `POST /v1/scans`.
 | `SETTLEMENT_TABLE` | Normalised settlement rows |
 | `CHECK_LIMITS_TABLE` | `/check` miss counters and blocks |
 
+The API Lambda needs `CONFIG_TABLE`, `SCANS_TABLE`, `FAULTS_TABLE`,
+`MEDIA_BUCKET`, `CALLBACKS_QUEUE_URL`, `DELIVERIES_TABLE`,
+`SETTLEMENT_TABLE`, and `CHECK_LIMITS_TABLE`.
+
+The callback worker needs `CONFIG_TABLE`, `SCANS_TABLE`,
+`DELIVERIES_TABLE`, and `CALLBACKS_QUEUE_URL`.
+
+`posmos-maintenance` needs `CONFIG_TABLE`, `SCANS_TABLE`,
+`SETTLEMENT_TABLE`, `DELIVERIES_TABLE`, and `CALLBACKS_QUEUE_URL`.
+
 ## `CONFIG_TABLE`
 
 Partition key `pk`, sort key `sk`.
@@ -173,6 +183,9 @@ CONFIG_TABLE=posmos-config-demo SCANS_TABLE=posmos-scans-demo \
 DELIVERIES_TABLE=posmos-deliveries-demo CALLBACKS_QUEUE_URL=https://sqs.example.invalid/callbacks \
 cargo run -p posmos-api --bin posmos-vendor -- \
   settle-review --payment-id 2f67e198-6734-4764-886a-0ef81c3f7bdc --as failed
+
+Confirming a review requires `--row-id` of an unclaimed credit row on the
+same terminal with the exact amount. A tolerant-tie review uses that row id.
 ```
 
 Give the vendor key to the partner server, not to a public store app.
@@ -206,10 +219,14 @@ callbacks (`callbacks_eligible` is treated as false when absent).
 ```
 pk = internal_id
 sk = callback#loaded#-#1
-state = pending | delivered | failed
+state = pending | delivered | failed | skipped | review
 attempts, last_http_status, last_attempt_at, delivered_at
+queued, queued_until
 external_ref optional
 ```
+
+`queued_until` is a unix time. After it passes, the sweep queues the delivery
+again if the earlier message was lost.
 
 200 and 409 mean delivered. Other results retry with increasing gaps for about
 24 hours, then the delivery is marked failed and logged.
@@ -341,7 +358,8 @@ Every `/v1/*` call except `/v1/health` requires:
 1. Create `DELIVERIES_TABLE` (`internal_id`, `method_status`) with GSI
    `due-index` (`state`, `next_attempt_at`).
 2. Create `SETTLEMENT_TABLE` (`source_row_id`) with GSI `terminal_rrn-index`
-   (`terminal_id`, `rrn`) and GSI `settlement_day-index` (`settlement_date`).
+   (`terminal_id`, `rrn`), GSI `settlement_day-index` (`settlement_date`),
+   and GSI `day-record-index` (`day_bucket`, `day`).
 3. Create `CHECK_LIMITS_TABLE` (`client_key`) with TTL on `ttl`.
 4. Add GSI `internal_id-index`, `terminal_rrn-index`, `receipt_day-index` and
    `uti-index` on `SCANS_TABLE`.
@@ -358,7 +376,7 @@ Every `/v1/*` call except `/v1/health` requires:
    batch size is 1, the delivery lease is 45 seconds, and the queue visibility
    timeout is 60 seconds. A slow receiver cannot be called twice at once.
 10. Create vendor records with `posmos-vendor`. Leave `AUTH`/`CLIENT` in
-    place.
+    place. Store the `/check` hashing secret on `AUTH`/`CHECK`.
 
 ## Rollback
 

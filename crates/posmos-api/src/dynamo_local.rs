@@ -20,6 +20,25 @@ pub fn table_name(prefix: &str, schema_name: &str) -> String {
     format!("{prefix}-{schema_name}")
 }
 
+pub fn require_endpoint() -> String {
+    std::env::var("DYNAMODB_ENDPOINT").unwrap_or_else(|_| {
+        panic!("DYNAMODB_ENDPOINT is required; DynamoDB Local tests must not skip")
+    })
+}
+
+pub async fn local_client() -> Client {
+    let endpoint = require_endpoint();
+    let conf = aws_sdk_dynamodb::Config::builder()
+        .behavior_version_latest()
+        .region(aws_sdk_dynamodb::config::Region::new("af-south-1"))
+        .endpoint_url(endpoint)
+        .credentials_provider(aws_sdk_dynamodb::config::Credentials::new(
+            "local", "local", None, None, "test",
+        ))
+        .build();
+    Client::from_conf(conf)
+}
+
 async fn create_table(
     client: &Client,
     prefix: &str,
