@@ -276,16 +276,10 @@ pub fn choose_row(
     }
     let scan_day = receipt_day(&scan.date_time);
     let mut exact = Vec::new();
+    let mut owned_exact = Vec::new();
     let mut mismatch = Vec::new();
     let mut tolerant = Vec::new();
     for row in rows {
-        if let Some(owner) = &row.matched_internal_id {
-            if owner != &scan.internal_id {
-                // A row held by a different slip is left alone. Same-slip
-                // duplicates are decided above from the earlier payment.
-                continue;
-            }
-        }
         let row_day = if row.row.settlement_date.is_empty() {
             receipt_day(&row.row.transaction_time)
         } else {
@@ -298,11 +292,16 @@ pub fn choose_row(
         if day_delta > cfg.nearby_days {
             continue;
         }
+        let owned_by_other = row
+            .matched_internal_id
+            .as_deref()
+            .is_some_and(|owner| owner != scan.internal_id);
         match fit_pair(scan, row, cfg) {
+            PairFit::Exact if owned_by_other => owned_exact.push(row),
             PairFit::Exact => exact.push(row),
-            PairFit::AmountMismatch => mismatch.push(row),
-            PairFit::Tolerant { score } => tolerant.push((score, row)),
-            PairFit::None => {}
+            PairFit::AmountMismatch if !owned_by_other => mismatch.push(row),
+            PairFit::Tolerant { score } if !owned_by_other => tolerant.push((score, row)),
+            _ => {}
         }
     }
     if exact.len() == 1 {
@@ -312,6 +311,27 @@ pub fn choose_row(
         };
     }
     if exact.len() > 1 {
+        return ScanFit::Review;
+    }
+    // An unused exact row already won above. If this scan's exact row is held
+    // by another payment, this later scan is a duplicate of that holder.
+    if owned_exact.len() == 1 {
+        let owner = owned_exact[0]
+            .matched_internal_id
+            .clone()
+            .unwrap_or_default();
+        let original = payments
+            .iter()
+            .find(|p| p.internal_id == owner)
+            .and_then(|p| p.duplicate_of.clone())
+            .filter(|id| !id.is_empty())
+            .unwrap_or(owner);
+        return ScanFit::Duplicate {
+            source_row_id: owned_exact[0].row.source_row_id.clone(),
+            original_payment_id: original,
+        };
+    }
+    if owned_exact.len() > 1 {
         return ScanFit::Review;
     }
     if mismatch.len() == 1 && tolerant.is_empty() {
@@ -582,6 +602,30 @@ mod tests {
                 ScanFit::Confirm { source_row_id, .. } => assert_eq!(source_row_id, "exact"),
                 other => panic!("{other:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn later_scan_loses_an_owned_exact_row() {
+        let cfg = MatchConfig::default();
+        let mut later = scan("123456789012", "A1B2C3", 18750, "2026-11-05T14:07:36");
+        later.internal_id = "later-pay".into();
+        later.scanned_at = "2026-11-05T12:10:00Z".into();
+        later.uti = "aaaaaaaa-aaaa-4aaa-8000-aaaaaaaaaaaa".into();
+        let mut owned = row(
+            "owned",
+            "123456789012",
+            Some("A1B2C3"),
+            18750,
+            "2026-11-05T14:07:36",
+        );
+        owned.matched_internal_id = Some("early-pay".into());
+        match choose_row(&later, &[owned], &[], &cfg, false) {
+            ScanFit::Duplicate {
+                original_payment_id,
+                ..
+            } => assert_eq!(original_payment_id, "early-pay"),
+            other => panic!("{other:?}"),
         }
     }
 

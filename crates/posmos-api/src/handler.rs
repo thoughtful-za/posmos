@@ -535,6 +535,20 @@ where
         if let Ok(day_scans) = self.scans.list_by_day(day).await {
             candidates.extend(day_scans);
         }
+        if let Ok(date) = chrono::NaiveDate::parse_from_str(day, "%Y-%m-%d") {
+            for delta in 1..=cfg.nearby_days {
+                if let Some(prev) = date.checked_sub_days(chrono::Days::new(delta as u64)) {
+                    if let Ok(day_scans) = self.scans.list_by_day(&prev.to_string()).await {
+                        candidates.extend(day_scans);
+                    }
+                }
+                if let Some(next) = date.checked_add_days(chrono::Days::new(delta as u64)) {
+                    if let Ok(day_scans) = self.scans.list_by_day(&next.to_string()).await {
+                        candidates.extend(day_scans);
+                    }
+                }
+            }
+        }
         let probe = crate::models::ScanRecord {
             dedup_key: receipt.dedup_key.clone(),
             internal_id: String::new(),

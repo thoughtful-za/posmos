@@ -51,6 +51,7 @@ pub trait ScanStore: Send + Sync {
     ) -> Result<ScanRecord, StoreError>;
     async fn list_by_day(&self, day: &str) -> Result<Vec<ScanRecord>, StoreError>;
     async fn list_by_uti(&self, uti: &str) -> Result<Vec<ScanRecord>, StoreError>;
+    async fn list_reviews(&self) -> Result<Vec<ScanRecord>, StoreError>;
     async fn save_scan(&self, record: &ScanRecord) -> Result<(), StoreError>;
 }
 

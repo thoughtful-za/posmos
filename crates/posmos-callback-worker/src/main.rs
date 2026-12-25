@@ -143,7 +143,10 @@ async fn deliver(
     }
     let vendor = config.vendor(&record.vendor_id).await.map_err(|_| ())?;
     if !vendor.enabled {
-        // Hold without consuming the retry window.
+        // Hold without consuming the retry window. Sweep will try again.
+        record.queued = false;
+        record.next_attempt_at = Utc::now().timestamp() + 60;
+        deliveries.save(&record).await.map_err(|_| ())?;
         return Ok(());
     }
     let methods = config.methods(&record.vendor_id).await.map_err(|_| ())?;

@@ -166,7 +166,7 @@ impl ConfigStore for AwsConfigStore {
                 methods.push(DeliveryMethod {
                     method_id: "callback".into(),
                     kind: MethodKind::Webhook,
-                    enabled: vendor.enabled,
+                    enabled: true,
                     webhook_url: url,
                     webhook_secret: secret,
                     statuses: vendor.callback_statuses.clone(),
@@ -426,6 +426,25 @@ impl ScanStore for AwsScanStore {
             .index_name("receipt_day-index")
             .key_condition_expression("receipt_day = :d")
             .expression_attribute_values(":d", AttributeValue::S(day.to_string()))
+            .send()
+            .await
+            .map_err(|_| StoreError::Backend)?;
+        let mut scans = Vec::new();
+        for item in out.items.unwrap_or_default() {
+            if let Some(dedup) = str_attr(&item, "dedup_key") {
+                scans.push(self.get_by_dedup(&dedup).await?);
+            }
+        }
+        Ok(scans)
+    }
+
+    async fn list_reviews(&self) -> Result<Vec<ScanRecord>, StoreError> {
+        let out = self
+            .client
+            .scan()
+            .table_name(&self.table)
+            .filter_expression("review = :r")
+            .expression_attribute_values(":r", AttributeValue::Bool(true))
             .send()
             .await
             .map_err(|_| StoreError::Backend)?;

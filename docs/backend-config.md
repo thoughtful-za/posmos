@@ -82,7 +82,7 @@ enabled = true
 max_receipt_age_hours = 24
 callback_url = https://callbacks.example.invalid/posmos
 callback_secret = <callback signing secret>
-callback_statuses = loaded, confirmed
+callback_statuses = loaded, confirmed, failed
 ```
 
 `callback_url` is optional. With no URL the vendor can still submit scans and
@@ -162,6 +162,19 @@ The tool writes new secrets to a file with owner-only permissions and does not
 print them. `show` hides secrets. Moving a terminal owned by another vendor
 requires `--force`.
 
+Payments held for internal review stay `loaded` in public responses. List and
+settle them with:
+
+```
+SCANS_TABLE=posmos-scans-demo cargo run -p posmos-api --bin posmos-vendor -- \
+  list-review
+
+CONFIG_TABLE=posmos-config-demo SCANS_TABLE=posmos-scans-demo \
+DELIVERIES_TABLE=posmos-deliveries-demo CALLBACKS_QUEUE_URL=https://sqs.example.invalid/callbacks \
+cargo run -p posmos-api --bin posmos-vendor -- \
+  settle-review --payment-id 2f67e198-6734-4764-886a-0ef81c3f7bdc --as failed
+```
+
 Give the vendor key to the partner server, not to a public store app.
 
 ## `SCANS_TABLE`
@@ -176,7 +189,9 @@ backfills a new GSI from attributes already on each item:
 1. Create GSI `internal_id-index` with partition key `internal_id`.
 2. Create GSI `terminal_rrn-index` with partition key `terminal_id` and sort
    key `rrn`.
-3. Wait until both indexes are `ACTIVE`.
+3. Create GSI `receipt_day-index` with partition key `receipt_day`.
+4. Create GSI `uti-index` with partition key `uti`.
+5. Wait until the indexes are `ACTIVE`.
 
 No item rewrite is required. Existing scans count as `loaded` when
 `check_status` is absent. They can be confirmed later and must not trigger
@@ -186,7 +201,7 @@ callbacks (`callbacks_eligible` is treated as false when absent).
 
 ```
 pk = internal_id
-sk = callback#loaded
+sk = callback#loaded#-#1
 state = pending | delivered | failed
 attempts, last_http_status, last_attempt_at, delivered_at
 external_ref optional
@@ -198,7 +213,7 @@ external_ref optional
 Operator resend is an IAM-only Lambda invoke of `posmos-callback-worker`:
 
 ```
-{"posmos_job":"resend","payment_id":"2f67e198-6734-4764-886a-0ef81c3f7bdc","method_id":"callback","status":"loaded"}
+{"posmos_job":"resend","payment_id":"2f67e198-6734-4764-886a-0ef81c3f7bdc","method_id":"callback","status":"loaded#-#1"}
 ```
 
 ## Settlement input
@@ -223,17 +238,33 @@ There is no public route. Reading bank report files stays outside this repo.
 }
 ```
 
-A payment is confirmed only when terminal id, RRN (exact, case-sensitive) and
-amount in cents all agree on a credit row, and the match is unique. Confirmed
-is final. A later debit that relates to a confirmed payment is logged with the
-payment ID and a reason code only. `reversed` is reserved for a possible
-future status and is not implemented.
+After the rows for a calendar day are stored, mark that day complete:
+
+```
+{
+  "posmos_job": "settlement_complete",
+  "day": "2026-11-05",
+  "expected_count": 1,
+  "expected_total_cents": 18750
+}
+```
+
+Nothing becomes `failed` unless the day is marked complete and the stored row
+count and credit total agree with those expected values. Exact terminal id,
+RRN and amount are tried first. Tolerant matching then allows look-alike
+characters and a small number of other misreads, but the amount must still be
+exact and a clearly different auth code rejects the pair. Confirmed is final.
+A later debit that relates to a confirmed payment is logged with the payment
+ID and a reason code only. `reversed` is reserved for a possible future status
+and is not implemented.
 
 ## `/check`
 
 `GET /check/{payment_id}` needs no login. The body contains only
 `payment_id`, `status`, `amount`, `currency`, `terminal_id`, `paid_at`,
-`scanned_at`, `confirmed_at`, and `delivery`.
+`scanned_at`, `confirmed_at`, `failure_reason` when failed, `event_seq`, and
+`delivery`. Status is `loaded`, `confirmed`, `failed`, or `rejected`.
+`settled_amount_cents` and `duplicate_of` are never returned here.
 
 If the miss counter store is unavailable, `/check` returns 503 and does not
 skip the block. Scanning is unaffected.
@@ -299,16 +330,18 @@ Every `/v1/*` call except `/v1/health` requires:
 1. Create `DELIVERIES_TABLE` (`internal_id`, `method_status`) with GSI
    `due-index` (`state`, `next_attempt_at`).
 2. Create `SETTLEMENT_TABLE` (`source_row_id`) with GSI `terminal_rrn-index`
-   (`terminal_id`, `rrn`).
+   (`terminal_id`, `rrn`) and GSI `settlement_day-index` (`settlement_date`).
 3. Create `CHECK_LIMITS_TABLE` (`client_key`) with TTL on `ttl`.
-4. Add GSI `internal_id-index` and `terminal_rrn-index` on `SCANS_TABLE`.
+4. Add GSI `internal_id-index`, `terminal_rrn-index`, `receipt_day-index` and
+   `uti-index` on `SCANS_TABLE`.
 5. Add API Gateway route `GET /check/{payment_id}` with no authorizer.
 6. Grant the API Lambda read/write on the new tables and query on the new
    indexes.
 7. Grant the callback worker read/write on scans, deliveries, and vendors,
    and send on the callbacks queue.
 8. Deploy `posmos-maintenance` and allow IAM invoke from the settlement
-   importer. Schedule it every minute for allow-list and DNS refresh.
+   importer for `settlement` and `settlement_complete`. Schedule it every
+   minute for allow-list refresh, DNS refresh, and overdue-day logging.
 9. Schedule the callback worker every minute with `{"posmos_job":"sweep"}`.
 10. Create vendor records with `posmos-vendor`. Leave `AUTH`/`CLIENT` in
     place.

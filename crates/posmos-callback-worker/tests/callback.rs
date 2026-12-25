@@ -119,3 +119,11 @@ fn private_addresses_are_refused() {
     assert!(!resolved_ips_are_public(&["169.254.1.1".parse().unwrap()]));
     assert!(resolved_ips_are_public(&["1.1.1.1".parse().unwrap()]));
 }
+
+#[test]
+fn overtaken_callback_is_skipped() {
+    let mut record = scan();
+    record.event_seq = 3;
+    assert!(posmos_callback_worker::callback_overtaken(&record, 1));
+    assert!(!posmos_callback_worker::callback_overtaken(&record, 3));
+}

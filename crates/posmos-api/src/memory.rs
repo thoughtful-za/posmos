@@ -20,7 +20,7 @@ pub struct MemoryBackend {
     pub auth: AuthMaterial,
     pub clients: Vec<ClientRecord>,
     pub terminals: HashMap<String, TerminalRecord>,
-    pub vendors: HashMap<String, VendorRecord>,
+    pub vendors: Mutex<HashMap<String, VendorRecord>>,
     pub vendor_keys: HashMap<String, Vec<VendorKey>>,
     pub extra_methods: HashMap<String, Vec<DeliveryMethod>>,
     pub allow_list: Mutex<AllowListSnapshot>,
@@ -79,7 +79,7 @@ impl MemoryBackend {
                 legacy: true,
             }],
             terminals,
-            vendors,
+            vendors: Mutex::new(vendors),
             vendor_keys: HashMap::new(),
             extra_methods: HashMap::new(),
             allow_list: Mutex::new(AllowListSnapshot::default()),
@@ -194,6 +194,8 @@ impl ConfigStore for MemoryBackend {
     }
     async fn vendor(&self, vendor_id: &str) -> Result<VendorRecord, StoreError> {
         self.vendors
+            .lock()
+            .map_err(|_| StoreError::Backend)?
             .get(vendor_id)
             .cloned()
             .ok_or(StoreError::NotFound)
@@ -207,13 +209,19 @@ impl ConfigStore for MemoryBackend {
             .get(vendor_id)
             .cloned()
             .unwrap_or_default();
-        if let Some(vendor) = self.vendors.get(vendor_id) {
+        let vendor = self
+            .vendors
+            .lock()
+            .map_err(|_| StoreError::Backend)?
+            .get(vendor_id)
+            .cloned();
+        if let Some(vendor) = vendor.as_ref() {
             if vendor.callback_config_ok() {
                 if let (Some(url), Some(secret)) = (&vendor.callback_url, &vendor.callback_secret) {
                     methods.push(DeliveryMethod {
                         method_id: "callback".to_string(),
                         kind: MethodKind::Webhook,
-                        enabled: vendor.enabled,
+                        enabled: true,
                         webhook_url: url.clone(),
                         webhook_secret: secret.clone(),
                         statuses: vendor.callback_statuses.clone(),
@@ -311,6 +319,17 @@ impl ScanStore for MemoryBackend {
             .map_err(|_| StoreError::Backend)?
             .values()
             .filter(|s| s.uti.eq_ignore_ascii_case(uti))
+            .cloned()
+            .collect())
+    }
+
+    async fn list_reviews(&self) -> Result<Vec<ScanRecord>, StoreError> {
+        Ok(self
+            .scans
+            .lock()
+            .map_err(|_| StoreError::Backend)?
+            .values()
+            .filter(|s| s.review)
             .cloned()
             .collect())
     }

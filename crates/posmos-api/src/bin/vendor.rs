@@ -38,12 +38,66 @@ async fn run() -> Result<(), String> {
         "enable" => set_enabled(&dynamo, &table, &args, true).await,
         "disable" => set_enabled(&dynamo, &table, &args, false).await,
         "show" => show(&dynamo, &table, &args).await,
+        "list-review" => list_review().await,
+        "settle-review" => settle_review_cmd(&args).await,
         _ => Err(usage()),
     }
 }
 
 fn usage() -> String {
-    "usage: posmos-vendor <create|rotate-key|rotate-callback-secret|add-terminal|move-terminal|remove-terminal|set-callback|clear-callback|enable|disable|show> ...".into()
+    "usage: posmos-vendor <create|rotate-key|rotate-callback-secret|add-terminal|move-terminal|remove-terminal|set-callback|clear-callback|enable|disable|show|list-review|settle-review> ...".into()
+}
+
+async fn list_review() -> Result<(), String> {
+    let scans_table = env::var("SCANS_TABLE").map_err(|_| "SCANS_TABLE is required".to_string())?;
+    let shared = aws_config::load_from_env().await;
+    let dynamo = aws_sdk_dynamodb::Client::new(&shared);
+    let scans = posmos_api::aws::AwsScanStore::new(dynamo, scans_table);
+    let rows = posmos_api::store::ScanStore::list_reviews(&scans)
+        .await
+        .map_err(|_| "could not list review payments".to_string())?;
+    for scan in rows {
+        println!(
+            "payment_id={} day={} terminal_id={} status={}",
+            scan.internal_id,
+            scan.receipt_day,
+            scan.terminal_id,
+            scan.public_status()
+        );
+    }
+    Ok(())
+}
+
+async fn settle_review_cmd(args: &[String]) -> Result<(), String> {
+    let payment_id = flag(args, "--payment-id").ok_or("--payment-id is required")?;
+    let decision = flag(args, "--as").ok_or("--as confirmed|failed is required")?;
+    let confirm = match decision.as_str() {
+        "confirmed" => true,
+        "failed" => false,
+        _ => return Err("--as must be confirmed or failed".into()),
+    };
+    let config_table =
+        env::var("CONFIG_TABLE").map_err(|_| "CONFIG_TABLE is required".to_string())?;
+    let scans_table = env::var("SCANS_TABLE").map_err(|_| "SCANS_TABLE is required".to_string())?;
+    let deliveries_table =
+        env::var("DELIVERIES_TABLE").map_err(|_| "DELIVERIES_TABLE is required".to_string())?;
+    let queue_url = env::var("CALLBACKS_QUEUE_URL")
+        .map_err(|_| "CALLBACKS_QUEUE_URL is required".to_string())?;
+    let shared = aws_config::load_from_env().await;
+    let dynamo = aws_sdk_dynamodb::Client::new(&shared);
+    let sqs = aws_sdk_sqs::Client::new(&shared);
+    posmos_api::settlement::settle_review(
+        &posmos_api::aws::AwsScanStore::new(dynamo.clone(), scans_table),
+        &posmos_api::aws::AwsConfigStore::new(dynamo.clone(), config_table),
+        &posmos_api::aws::AwsDeliveryStore::new(dynamo, deliveries_table),
+        &posmos_api::aws::AwsCallbackQueue::new(sqs, queue_url),
+        &payment_id,
+        confirm,
+    )
+    .await
+    .map_err(|_| "could not settle review payment".to_string())?;
+    println!("payment {payment_id} settled as {decision}");
+    Ok(())
 }
 
 fn flag(args: &[String], name: &str) -> Option<String> {

@@ -49,6 +49,9 @@ where
         .flags()
         .await
         .unwrap_or_else(|_| crate::models::RuntimeFlags::defaults_for_tests());
+    for day in &days {
+        ensure_day(settlements, day).await?;
+    }
     for day in days {
         reconcile_day(
             scans,
@@ -125,6 +128,7 @@ where
         .flags()
         .await
         .unwrap_or_else(|_| crate::models::RuntimeFlags::defaults_for_tests());
+    ensure_day(settlements, &scan.receipt_day).await?;
     reconcile_day(
         scans,
         settlements,
@@ -135,6 +139,21 @@ where
         &flags.match_config(),
     )
     .await
+}
+
+async fn ensure_day<T: SettlementStore>(settlements: &T, day: &str) -> Result<(), StoreError> {
+    if settlements.get_day(day).await?.is_some() {
+        return Ok(());
+    }
+    settlements
+        .save_day(&SettlementDay {
+            day: day.to_string(),
+            complete: false,
+            expected_count: 0,
+            expected_total_cents: 0,
+            overdue_logged: false,
+        })
+        .await
 }
 
 pub async fn reconcile_day<S, T, C, D, Q>(
@@ -540,11 +559,8 @@ where
     let Some(vendor_id) = scan.vendor_id.as_deref() else {
         return Ok(());
     };
-    if let Ok(vendor) = config.vendor(vendor_id).await {
-        if !vendor.enabled {
-            return Ok(());
-        }
-    }
+    // A disabled vendor still gets pending delivery records. The worker holds
+    // sending until the vendor is enabled again, without using the retry window.
     let methods = config.methods(vendor_id).await.unwrap_or_default();
     let now = Utc::now().timestamp();
     let reason_key = failure_reason.unwrap_or("-");

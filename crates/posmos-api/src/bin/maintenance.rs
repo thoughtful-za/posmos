@@ -4,7 +4,7 @@ use posmos_api::aws::{
     required_env, AwsConfigStore, AwsDeliveryStore, AwsScanStore, AwsSettlementStore,
 };
 use posmos_api::models::{AllowListSnapshot, SettlementRow};
-use posmos_api::settlement::ingest_rows;
+use posmos_api::settlement::{complete_day, ingest_rows, log_overdue_days};
 use posmos_api::store::{ConfigStore, DeliveryStore};
 use serde::Deserialize;
 use serde_json::Value;
@@ -13,6 +13,9 @@ use serde_json::Value;
 struct Job {
     posmos_job: Option<String>,
     rows: Option<Vec<SettlementRow>>,
+    day: Option<String>,
+    expected_count: Option<u32>,
+    expected_total_cents: Option<i64>,
 }
 
 #[tokio::main]
@@ -31,6 +34,9 @@ async fn handler(event: LambdaEvent<Value>) -> Result<Value, Error> {
     let job: Job = serde_json::from_value(event.payload.clone()).unwrap_or(Job {
         posmos_job: None,
         rows: None,
+        day: None,
+        expected_count: None,
+        expected_total_cents: None,
     });
     match job.posmos_job.as_deref() {
         Some("settlement") => {
@@ -38,8 +44,22 @@ async fn handler(event: LambdaEvent<Value>) -> Result<Value, Error> {
             let n = ingest_settlement(rows).await.map_err(Error::from)?;
             Ok(serde_json::json!({"accepted": n}))
         }
+        Some("settlement_complete") => {
+            let day = job.day.ok_or_else(|| Error::from("missing day"))?;
+            let expected_count = job
+                .expected_count
+                .ok_or_else(|| Error::from("missing expected_count"))?;
+            let expected_total_cents = job
+                .expected_total_cents
+                .ok_or_else(|| Error::from("missing expected_total_cents"))?;
+            mark_day_complete(&day, expected_count, expected_total_cents)
+                .await
+                .map_err(Error::from)?;
+            Ok(serde_json::json!({"ok": true}))
+        }
         _ => {
             refresh_lists().await.map_err(Error::from)?;
+            check_overdue().await.map_err(Error::from)?;
             Ok(serde_json::json!({"ok": true}))
         }
     }
@@ -75,7 +95,16 @@ async fn refresh_lists() -> Result<(), String> {
     Ok(())
 }
 
-async fn ingest_settlement(rows: Vec<SettlementRow>) -> Result<usize, String> {
+async fn settlement_stores() -> Result<
+    (
+        AwsConfigStore,
+        AwsScanStore,
+        AwsSettlementStore,
+        AwsDeliveryStore,
+        posmos_api::aws::AwsCallbackQueue,
+    ),
+    String,
+> {
     let config_table = required_env("CONFIG_TABLE")?;
     let scans_table = required_env("SCANS_TABLE")?;
     let settlement_table = required_env("SETTLEMENT_TABLE")?;
@@ -84,14 +113,60 @@ async fn ingest_settlement(rows: Vec<SettlementRow>) -> Result<usize, String> {
     let shared = aws_config::load_from_env().await;
     let dynamo = aws_sdk_dynamodb::Client::new(&shared);
     let sqs = aws_sdk_sqs::Client::new(&shared);
-    let config = AwsConfigStore::new(dynamo.clone(), config_table);
-    let scans = AwsScanStore::new(dynamo.clone(), scans_table);
-    let settlements = AwsSettlementStore::new(dynamo.clone(), settlement_table);
-    let deliveries = AwsDeliveryStore::new(dynamo, deliveries_table);
-    let queue = posmos_api::aws::AwsCallbackQueue::new(sqs, queue_url);
+    Ok((
+        AwsConfigStore::new(dynamo.clone(), config_table),
+        AwsScanStore::new(dynamo.clone(), scans_table),
+        AwsSettlementStore::new(dynamo.clone(), settlement_table),
+        AwsDeliveryStore::new(dynamo, deliveries_table),
+        posmos_api::aws::AwsCallbackQueue::new(sqs, queue_url),
+    ))
+}
+
+async fn ingest_settlement(rows: Vec<SettlementRow>) -> Result<usize, String> {
+    let (config, scans, settlements, deliveries, queue) = settlement_stores().await?;
     ingest_rows(&scans, &settlements, &config, &deliveries, &queue, rows)
         .await
         .map_err(|_| "ingest".to_string())
+}
+
+async fn mark_day_complete(
+    day: &str,
+    expected_count: u32,
+    expected_total_cents: i64,
+) -> Result<(), String> {
+    let (config, scans, settlements, deliveries, queue) = settlement_stores().await?;
+    complete_day(
+        &scans,
+        &settlements,
+        &config,
+        &deliveries,
+        &queue,
+        day,
+        expected_count,
+        expected_total_cents,
+    )
+    .await
+    .map_err(|_| "complete".to_string())
+}
+
+async fn check_overdue() -> Result<(), String> {
+    let config_table = required_env("CONFIG_TABLE")?;
+    let scans_table = required_env("SCANS_TABLE")?;
+    let settlement_table = required_env("SETTLEMENT_TABLE")?;
+    let shared = aws_config::load_from_env().await;
+    let dynamo = aws_sdk_dynamodb::Client::new(&shared);
+    let config = AwsConfigStore::new(dynamo.clone(), config_table);
+    let scans = AwsScanStore::new(dynamo.clone(), scans_table);
+    let settlements = AwsSettlementStore::new(dynamo, settlement_table);
+    let flags = config.flags().await.map_err(|_| "flags".to_string())?;
+    log_overdue_days(
+        &scans,
+        &settlements,
+        chrono::Utc::now(),
+        flags.settlement_overdue_hours,
+    )
+    .await
+    .map_err(|_| "overdue".to_string())
 }
 
 #[allow(dead_code)]
