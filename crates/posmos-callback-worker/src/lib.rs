@@ -74,6 +74,11 @@ pub fn webhook_payload(scan: &ScanRecord, status: &str) -> Result<Vec<u8>, serde
                 value["settled_amount_cents"] = serde_json::Value::from(amount);
             }
         }
+        if scan.failure_reason.as_deref() == Some("duplicate") {
+            if let Some(original) = &scan.duplicate_of {
+                value["duplicate_of"] = serde_json::Value::String(original.clone());
+            }
+        }
     }
     serde_json::to_vec(&value)
 }

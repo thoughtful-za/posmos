@@ -490,6 +490,7 @@ async fn check_returns_allow_listed_fields_only() {
     assert!(v.get("internal_id").is_none());
     assert!(v.get("rrn").is_none());
     assert!(v.get("settled_amount_cents").is_none());
+    assert!(v.get("duplicate_of").is_none());
     assert!(resp.headers.iter().any(|(k, _)| k == "x-robots-tag"));
 }
 

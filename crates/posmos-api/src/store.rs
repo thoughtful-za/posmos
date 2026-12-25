@@ -50,7 +50,7 @@ pub trait ScanStore: Send + Sync {
         confirmed_at: &str,
     ) -> Result<ScanRecord, StoreError>;
     async fn list_by_day(&self, day: &str) -> Result<Vec<ScanRecord>, StoreError>;
-    async fn list_all(&self) -> Result<Vec<ScanRecord>, StoreError>;
+    async fn list_by_uti(&self, uti: &str) -> Result<Vec<ScanRecord>, StoreError>;
     async fn save_scan(&self, record: &ScanRecord) -> Result<(), StoreError>;
 }
 
@@ -70,7 +70,7 @@ pub trait SettlementStore: Send + Sync {
         reason: &str,
     ) -> Result<(), StoreError>;
     async fn record_mismatch(&self, mismatch: MismatchRecord) -> Result<(), StoreError>;
-    async fn list_all(&self) -> Result<Vec<SettlementRecord>, StoreError>;
+    async fn list_by_day(&self, day: &str) -> Result<Vec<SettlementRecord>, StoreError>;
     async fn claim_row(&self, source_row_id: &str, internal_id: &str) -> Result<bool, StoreError>;
     async fn get_day(&self, day: &str) -> Result<Option<SettlementDay>, StoreError>;
     async fn save_day(&self, day: &SettlementDay) -> Result<(), StoreError>;

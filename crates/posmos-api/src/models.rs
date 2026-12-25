@@ -74,6 +74,8 @@ pub struct ScanResponse {
     pub settled_amount_cents: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub event_seq: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duplicate_of: Option<String>,
     pub video_upload: Option<PresignedPut>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
@@ -84,6 +86,15 @@ impl ScanResponse {
         outcome: ScanOutcome,
         scan: &ScanRecord,
         video_upload: Option<PresignedPut>,
+    ) -> Self {
+        Self::from_scan_for_vendor(outcome, scan, video_upload, true)
+    }
+
+    pub fn from_scan_for_vendor(
+        outcome: ScanOutcome,
+        scan: &ScanRecord,
+        video_upload: Option<PresignedPut>,
+        show_duplicate_of: bool,
     ) -> Self {
         let failed = scan.check_status == CheckStatus::Failed;
         Self {
@@ -105,6 +116,14 @@ impl ScanResponse {
                 None
             },
             event_seq: Some(scan.event_seq),
+            duplicate_of: if failed
+                && show_duplicate_of
+                && scan.failure_reason.as_deref() == Some("duplicate")
+            {
+                scan.duplicate_of.clone()
+            } else {
+                None
+            },
             video_upload,
             reason: None,
         }
@@ -120,6 +139,7 @@ impl ScanResponse {
             failure_reason: None,
             settled_amount_cents: None,
             event_seq: None,
+            duplicate_of: None,
             video_upload: None,
             reason: reason.map(|s| s.to_string()),
         }
@@ -189,6 +209,7 @@ pub struct RuntimeFlags {
     pub match_min_score: u32,
     pub match_nearby_days: i64,
     pub settlement_overdue_hours: i64,
+    pub uti_max_edits: u32,
 }
 
 impl RuntimeFlags {
@@ -212,6 +233,9 @@ impl RuntimeFlags {
             match_min_score: 4,
             match_nearby_days: 2,
             settlement_overdue_hours: 48,
+            // A UUID has 32 hex digits. Two edits absorbs a short OCR slip
+            // and is far below the distance between two genuine sale ids.
+            uti_max_edits: 2,
         }
     }
 
@@ -222,6 +246,7 @@ impl RuntimeFlags {
             time_window_secs: self.match_time_window_secs,
             min_score: self.match_min_score,
             nearby_days: self.match_nearby_days,
+            uti_max_edits: self.uti_max_edits,
         }
     }
 }
@@ -423,6 +448,10 @@ pub struct ScanRecord {
     pub scanned_rrn: String,
     pub scanned_auth_code: String,
     pub settlement_rrn: Option<String>,
+    /// Payment that holds the settlement row. Always the confirmed original.
+    pub duplicate_of: Option<String>,
+    /// Later conflicting reading kept for matching or review.
+    pub later_reading_json: Option<String>,
 }
 
 impl ScanRecord {

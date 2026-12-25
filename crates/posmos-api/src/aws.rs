@@ -63,6 +63,7 @@ impl ConfigStore for AwsConfigStore {
             match_min_score: num_attr(&item, "match_min_score").unwrap_or(4) as u32,
             match_nearby_days: num_attr(&item, "match_nearby_days").unwrap_or(2),
             settlement_overdue_hours: num_attr(&item, "settlement_overdue_hours").unwrap_or(48),
+            uti_max_edits: num_attr(&item, "uti_max_edits").unwrap_or(2) as u32,
         })
     }
 
@@ -437,9 +438,24 @@ impl ScanStore for AwsScanStore {
         Ok(scans)
     }
 
-    async fn list_all(&self) -> Result<Vec<ScanRecord>, StoreError> {
-        // Used only by operator review listing in tests and maintenance.
-        self.list_by_day("").await
+    async fn list_by_uti(&self, uti: &str) -> Result<Vec<ScanRecord>, StoreError> {
+        let out = self
+            .client
+            .query()
+            .table_name(&self.table)
+            .index_name("uti-index")
+            .key_condition_expression("uti = :u")
+            .expression_attribute_values(":u", AttributeValue::S(uti.to_string()))
+            .send()
+            .await
+            .map_err(|_| StoreError::Backend)?;
+        let mut scans = Vec::new();
+        for item in out.items.unwrap_or_default() {
+            if let Some(dedup) = str_attr(&item, "dedup_key") {
+                scans.push(self.get_by_dedup(&dedup).await?);
+            }
+        }
+        Ok(scans)
     }
 
     async fn save_scan(&self, record: &ScanRecord) -> Result<(), StoreError> {
@@ -595,6 +611,8 @@ fn scan_from_item(item: &HashMap<String, AttributeValue>) -> Result<ScanRecord, 
             .or_else(|| str_attr(item, "auth_code"))
             .unwrap_or_default(),
         settlement_rrn: str_attr(item, "settlement_rrn"),
+        duplicate_of: str_attr(item, "duplicate_of"),
+        later_reading_json: str_attr(item, "later_reading_json"),
     })
 }
 
@@ -743,23 +761,22 @@ impl SettlementStore for AwsSettlementStore {
         .await
     }
 
-    async fn list_all(&self) -> Result<Vec<SettlementRecord>, StoreError> {
+    async fn list_by_day(&self, day: &str) -> Result<Vec<SettlementRecord>, StoreError> {
         let out = self
             .client
-            .scan()
+            .query()
             .table_name(&self.table)
+            .index_name("settlement_day-index")
+            .key_condition_expression("settlement_date = :d")
+            .expression_attribute_values(":d", AttributeValue::S(day.to_string()))
             .send()
             .await
             .map_err(|_| StoreError::Backend)?;
-        let mut rows = Vec::new();
-        for item in out.items.unwrap_or_default() {
-            let id = str_attr(&item, "source_row_id").unwrap_or_default();
-            if id.starts_with("DAY#") {
-                continue;
-            }
-            rows.push(settlement_from_item(&item)?);
-        }
-        Ok(rows)
+        out.items
+            .unwrap_or_default()
+            .iter()
+            .map(settlement_from_item)
+            .collect()
     }
 
     async fn claim_row(&self, source_row_id: &str, internal_id: &str) -> Result<bool, StoreError> {

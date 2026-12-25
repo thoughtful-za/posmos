@@ -162,6 +162,31 @@ async fn deliver(
         return Ok(());
     }
     let scan = scan_now;
+    let mut scan = scan;
+    if scan.failure_reason.as_deref() == Some("duplicate") {
+        if let Some(original_id) = scan.duplicate_of.clone() {
+            let visible = match (
+                config.terminal(&scan.terminal_id).await,
+                scans.get_by_internal_id(&original_id).await,
+            ) {
+                (Ok(failed_terminal), Ok(original)) => {
+                    match config.terminal(&original.terminal_id).await {
+                        Ok(original_terminal) => {
+                            failed_terminal.vendor_id.is_some()
+                                && failed_terminal.vendor_id == original_terminal.vendor_id
+                                && failed_terminal.vendor_id.as_deref()
+                                    == Some(record.vendor_id.as_str())
+                        }
+                        Err(_) => false,
+                    }
+                }
+                _ => false,
+            };
+            if !visible {
+                scan.duplicate_of = None;
+            }
+        }
+    }
     let payload = webhook_payload(&scan, status).map_err(|_| ())?;
     let signature = sign_webhook(&method.webhook_secret, &payload);
     let now = Utc::now();

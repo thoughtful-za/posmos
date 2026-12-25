@@ -36,6 +36,8 @@ fn scan() -> ScanRecord {
         scanned_rrn: "123456789012".into(),
         scanned_auth_code: "A1B2C3".into(),
         settlement_rrn: None,
+        duplicate_of: None,
+        later_reading_json: None,
     }
 }
 
@@ -90,6 +92,17 @@ fn failed_payload_includes_reason_and_settled_amount() {
     assert!(text.contains("amount_mismatch"));
     assert!(text.contains("settled_amount_cents"));
     assert!(text.contains("event_seq"));
+}
+
+#[test]
+fn duplicate_callback_includes_duplicate_of() {
+    let mut record = scan();
+    record.check_status = CheckStatus::Failed;
+    record.failure_reason = Some("duplicate".into());
+    record.duplicate_of = Some("2f67e198-6734-4764-886a-0ef81c3f7bdc".into());
+    let text = String::from_utf8(webhook_payload(&record, "failed").unwrap()).unwrap();
+    assert!(text.contains("duplicate_of"));
+    assert!(text.contains("2f67e198-6734-4764-886a-0ef81c3f7bdc"));
 }
 
 #[test]

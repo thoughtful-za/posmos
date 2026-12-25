@@ -304,12 +304,13 @@ impl ScanStore for MemoryBackend {
             .collect())
     }
 
-    async fn list_all(&self) -> Result<Vec<ScanRecord>, StoreError> {
+    async fn list_by_uti(&self, uti: &str) -> Result<Vec<ScanRecord>, StoreError> {
         Ok(self
             .scans
             .lock()
             .map_err(|_| StoreError::Backend)?
             .values()
+            .filter(|s| s.uti.eq_ignore_ascii_case(uti))
             .cloned()
             .collect())
     }
@@ -483,12 +484,13 @@ impl SettlementStore for MemoryBackend {
         Ok(())
     }
 
-    async fn list_all(&self) -> Result<Vec<SettlementRecord>, StoreError> {
+    async fn list_by_day(&self, day: &str) -> Result<Vec<SettlementRecord>, StoreError> {
         Ok(self
             .settlements
             .lock()
             .map_err(|_| StoreError::Backend)?
             .values()
+            .filter(|r| r.row.settlement_date == day)
             .cloned()
             .collect())
     }

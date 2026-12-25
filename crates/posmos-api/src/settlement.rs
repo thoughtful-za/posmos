@@ -154,12 +154,18 @@ where
     Q: CallbackQueue,
 {
     let day_state = settlements.get_day(day).await?;
-    let rows = settlements.list_all().await?;
-    let day_rows: Vec<_> = rows
-        .iter()
-        .filter(|r| r.row.settlement_date == day)
-        .cloned()
-        .collect();
+    let day_rows = settlements.list_by_day(day).await?;
+    let mut rows = day_rows.clone();
+    if let Ok(date) = chrono::NaiveDate::parse_from_str(day, "%Y-%m-%d") {
+        for delta in 1..=cfg.nearby_days {
+            if let Some(prev) = date.checked_sub_days(chrono::Days::new(delta as u64)) {
+                rows.extend(settlements.list_by_day(&prev.to_string()).await?);
+            }
+            if let Some(next) = date.checked_add_days(chrono::Days::new(delta as u64)) {
+                rows.extend(settlements.list_by_day(&next.to_string()).await?);
+            }
+        }
+    }
     let stored_count = day_rows.len() as u32;
     let stored_total: i64 = day_rows
         .iter()
@@ -190,6 +196,8 @@ where
         cfg,
         true,
         false,
+        false,
+        &rows,
     )
     .await?;
     apply_pass(
@@ -202,17 +210,20 @@ where
         cfg,
         false,
         true,
+        false,
+        &rows,
     )
     .await?;
 
     if complete {
         let latest = scans.list_by_day(day).await?;
-        let rows = settlements.list_all().await?;
         for scan in latest {
-            if scan.check_status != CheckStatus::Loaded || scan.review {
+            if scan.check_status == CheckStatus::Confirmed
+                || scan.check_status == CheckStatus::Rejected
+            {
                 continue;
             }
-            match choose_row(&scan, &rows, cfg, true) {
+            match choose_row(&scan, &rows, &payments, cfg, true) {
                 ScanFit::Confirm { .. }
                 | ScanFit::AmountMismatch { .. }
                 | ScanFit::Duplicate { .. } => {
@@ -225,6 +236,9 @@ where
                         &scan,
                         cfg,
                         true,
+                        true,
+                        &rows,
+                        &payments,
                     )
                     .await?;
                 }
@@ -259,6 +273,8 @@ async fn apply_pass<S, T, C, D, Q>(
     cfg: &MatchConfig,
     exact_only: bool,
     allow_nearby: bool,
+    allow_fail: bool,
+    rows: &[crate::models::SettlementRecord],
 ) -> Result<(), StoreError>
 where
     S: ScanStore,
@@ -274,10 +290,10 @@ where
         {
             continue;
         }
-        let rows = settlements.list_all().await?;
-        let fit = choose_row(&current, &rows, cfg, allow_nearby);
+        let fit = choose_row(&current, rows, payments, cfg, allow_nearby);
         match fit {
             ScanFit::Confirm { tolerant, .. } if exact_only && tolerant => {}
+            ScanFit::Duplicate { .. } | ScanFit::AmountMismatch { .. } if !allow_fail => {}
             ScanFit::Confirm { .. }
             | ScanFit::Duplicate { .. }
             | ScanFit::AmountMismatch { .. } => {
@@ -287,7 +303,7 @@ where
                         ScanFit::Confirm {
                             tolerant: false,
                             ..
-                        } | ScanFit::AmountMismatch { .. }
+                        }
                     )
                 {
                     continue;
@@ -301,6 +317,9 @@ where
                     &current,
                     cfg,
                     allow_nearby,
+                    allow_fail,
+                    rows,
+                    payments,
                 )
                 .await?;
             }
@@ -320,6 +339,9 @@ async fn apply_fit<S, T, C, D, Q>(
     scan: &ScanRecord,
     cfg: &MatchConfig,
     allow_nearby: bool,
+    allow_fail: bool,
+    rows: &[crate::models::SettlementRecord],
+    payments: &[ScanRecord],
 ) -> Result<(), StoreError>
 where
     S: ScanStore,
@@ -328,8 +350,7 @@ where
     D: DeliveryStore,
     Q: CallbackQueue,
 {
-    let rows = settlements.list_all().await?;
-    match choose_row(scan, &rows, cfg, allow_nearby) {
+    match choose_row(scan, rows, payments, cfg, allow_nearby) {
         ScanFit::Confirm {
             source_row_id,
             tolerant,
@@ -338,7 +359,14 @@ where
                 .claim_row(&source_row_id, &scan.internal_id)
                 .await?
             {
-                return fail_scan(scans, config, deliveries, queue, scan, "duplicate", None).await;
+                if !allow_fail {
+                    return Ok(());
+                }
+                let owner = rows
+                    .iter()
+                    .find(|r| r.row.source_row_id == source_row_id)
+                    .and_then(|r| r.matched_internal_id.clone());
+                return fail_duplicate(scans, config, deliveries, queue, scan, owner).await;
             }
             let row = rows.iter().find(|r| r.row.source_row_id == source_row_id);
             let mut next = scan.clone();
@@ -368,7 +396,7 @@ where
         ScanFit::AmountMismatch {
             settled_amount_cents,
             ..
-        } => {
+        } if allow_fail => {
             fail_scan(
                 scans,
                 config,
@@ -380,9 +408,21 @@ where
             )
             .await?;
         }
-        ScanFit::Duplicate { .. } => {
-            fail_scan(scans, config, deliveries, queue, scan, "duplicate", None).await?;
+        ScanFit::Duplicate {
+            original_payment_id,
+            ..
+        } if allow_fail => {
+            fail_duplicate(
+                scans,
+                config,
+                deliveries,
+                queue,
+                scan,
+                Some(original_payment_id),
+            )
+            .await?;
         }
+        ScanFit::AmountMismatch { .. } | ScanFit::Duplicate { .. } => {}
         ScanFit::Review => mark_review(scans, scan).await?,
         ScanFit::None => {}
     }
@@ -424,6 +464,48 @@ where
         &next,
         PaymentStatus::Failed,
         Some(reason),
+    )
+    .await
+}
+
+async fn fail_duplicate<S, C, D, Q>(
+    scans: &S,
+    config: &C,
+    deliveries: &D,
+    queue: &Q,
+    scan: &ScanRecord,
+    original: Option<String>,
+) -> Result<(), StoreError>
+where
+    S: ScanStore,
+    C: ConfigStore,
+    D: DeliveryStore,
+    Q: CallbackQueue,
+{
+    if scan.check_status == CheckStatus::Confirmed || scan.check_status == CheckStatus::Rejected {
+        return Ok(());
+    }
+    let original = original.filter(|id| !id.is_empty());
+    if scan.check_status == CheckStatus::Failed
+        && scan.failure_reason.as_deref() == Some("duplicate")
+        && scan.duplicate_of == original
+    {
+        return Ok(());
+    }
+    let mut next = scan.clone();
+    next.check_status = CheckStatus::Failed;
+    next.failure_reason = Some("duplicate".into());
+    next.duplicate_of = original;
+    next.review = false;
+    next.event_seq = next.event_seq.saturating_add(1);
+    scans.save_scan(&next).await?;
+    enqueue_status(
+        config,
+        deliveries,
+        queue,
+        &next,
+        PaymentStatus::Failed,
+        Some("duplicate"),
     )
     .await
 }

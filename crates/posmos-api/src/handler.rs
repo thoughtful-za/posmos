@@ -222,7 +222,49 @@ where
 
         if let Ok(existing) = self.scans.get_by_dedup(&receipt.dedup_key).await {
             return self
-                .handle_existing_scan(existing, too_old, &access, &flags, &scan)
+                .handle_existing_scan(existing, too_old, &access, &flags, &scan, client)
+                .await;
+        }
+        if let Some(existing) = self.find_same_slip(&receipt, &flags).await {
+            if client.mode == ClientMode::Vendor
+                && existing.terminal_id != receipt.terminal_id
+                && !self
+                    .vendor_may_see_terminal(client, &existing.terminal_id)
+                    .await
+            {
+                tracing::info!(client_id = %client.client_id, reason = "terminal_not_allowed", "scan refused");
+                return rejected(Some("terminal_not_allowed"));
+            }
+            if client.mode == ClientMode::Vendor {
+                match self.config.terminal(&existing.terminal_id).await {
+                    Ok(terminal) if self.vendor_allows(client, &terminal).await => {}
+                    _ => {
+                        tracing::info!(client_id = %client.client_id, reason = "terminal_not_allowed", "scan refused");
+                        return rejected(Some("terminal_not_allowed"));
+                    }
+                }
+            }
+            let mut kept = existing.clone();
+            if kept.rrn != receipt.rrn
+                || kept.auth_code != receipt.auth_code
+                || kept.amount_cents != receipt.total_amount_cents
+                || kept.date_time != receipt.date_time
+                || kept.terminal_id != receipt.terminal_id
+                || kept.uti != receipt.uti
+            {
+                kept.later_reading_json = serde_json::to_string(&serde_json::json!({
+                    "terminal_id": receipt.terminal_id,
+                    "uti": receipt.uti,
+                    "rrn": receipt.rrn,
+                    "auth_code": receipt.auth_code,
+                    "amount_cents": receipt.total_amount_cents,
+                    "date_time": receipt.date_time,
+                }))
+                .ok();
+                let _ = self.scans.save_scan(&kept).await;
+            }
+            return self
+                .handle_existing_scan(kept, too_old, &access, &flags, &scan, client)
                 .await;
         }
 
@@ -279,11 +321,13 @@ where
             scanned_rrn: receipt.rrn.clone(),
             scanned_auth_code: receipt.auth_code.clone(),
             settlement_rrn: None,
+            duplicate_of: None,
+            later_reading_json: None,
         };
 
         match self.scans.put_if_absent(record).await {
             Ok(ScanInsert::Duplicate(existing)) => {
-                self.handle_existing_scan(existing, too_old, &access, &flags, &scan)
+                self.handle_existing_scan(existing, too_old, &access, &flags, &scan, client)
                     .await
             }
             Ok(ScanInsert::Created(created)) => {
@@ -309,7 +353,9 @@ where
                 let video_upload = self.maybe_presign(&scan, &flags, &planned_video_key).await;
                 json(
                     200,
-                    &ScanResponse::from_scan(ScanOutcome::Done, &latest, video_upload),
+                    &self
+                        .scan_response(ScanOutcome::Done, &latest, video_upload, client)
+                        .await,
                 )
             }
             Err(_) => json_error(503, "unavailable"),
@@ -323,6 +369,7 @@ where
         access: &TerminalAccess,
         flags: &crate::models::RuntimeFlags,
         scan: &ScanRequest,
+        client: &ClientRecord,
     ) -> ApiResponse {
         if existing.check_status == CheckStatus::Rejected {
             if too_old {
@@ -359,7 +406,9 @@ where
                     };
                     json(
                         200,
-                        &ScanResponse::from_scan(ScanOutcome::Done, &latest, video_upload),
+                        &self
+                            .scan_response(ScanOutcome::Done, &latest, video_upload, client)
+                            .await,
                     )
                 }
                 Err(_) => json_error(503, "unavailable"),
@@ -382,7 +431,9 @@ where
                 .unwrap_or(existing);
             json(
                 200,
-                &ScanResponse::from_scan(ScanOutcome::Duplicate, &latest, None),
+                &self
+                    .scan_response(ScanOutcome::Duplicate, &latest, None, client)
+                    .await,
             )
         }
     }
@@ -434,6 +485,98 @@ where
                 Err(rejected(Some("terminal_not_allowed")))
             }
             Err(_) => Err(rejected(None)),
+        }
+    }
+
+    async fn scan_response(
+        &self,
+        outcome: ScanOutcome,
+        scan: &crate::models::ScanRecord,
+        video_upload: Option<crate::models::PresignedPut>,
+        client: &ClientRecord,
+    ) -> ScanResponse {
+        let show = self.duplicate_of_visible(scan, client).await;
+        ScanResponse::from_scan_for_vendor(outcome, scan, video_upload, show)
+    }
+
+    async fn duplicate_of_visible(
+        &self,
+        scan: &crate::models::ScanRecord,
+        client: &ClientRecord,
+    ) -> bool {
+        let Some(original_id) = scan.duplicate_of.as_deref() else {
+            return false;
+        };
+        let Ok(original) = self.scans.get_by_internal_id(original_id).await else {
+            return false;
+        };
+        if client.mode == ClientMode::Open {
+            return true;
+        }
+        self.vendor_may_see_terminal(client, &scan.terminal_id)
+            .await
+            && self
+                .vendor_may_see_terminal(client, &original.terminal_id)
+                .await
+    }
+
+    async fn find_same_slip(
+        &self,
+        receipt: &ParsedReceipt,
+        flags: &crate::models::RuntimeFlags,
+    ) -> Option<crate::models::ScanRecord> {
+        let cfg = flags.match_config();
+        let mut candidates = self
+            .scans
+            .list_by_uti(&receipt.uti)
+            .await
+            .unwrap_or_default();
+        let day = receipt.date_time.get(..10).unwrap_or(&receipt.date_time);
+        if let Ok(day_scans) = self.scans.list_by_day(day).await {
+            candidates.extend(day_scans);
+        }
+        let probe = crate::models::ScanRecord {
+            dedup_key: receipt.dedup_key.clone(),
+            internal_id: String::new(),
+            terminal_id: receipt.terminal_id.clone(),
+            amount_cents: receipt.total_amount_cents,
+            currency: String::new(),
+            scanned_at: String::new(),
+            outcome: ScanOutcome::Done,
+            date_time: receipt.date_time.clone(),
+            uti: receipt.uti.clone(),
+            rrn: receipt.rrn.clone(),
+            auth_code: receipt.auth_code.clone(),
+            response_code: receipt.response_code.clone(),
+            masked_pan_last4: None,
+            tsn: None,
+            profile_id: receipt.profile_id.clone(),
+            video_object_key: None,
+            terminal_known: true,
+            check_status: CheckStatus::Loaded,
+            vendor_id: None,
+            confirmed_at: None,
+            callbacks_eligible: false,
+            failure_reason: None,
+            settled_amount_cents: None,
+            event_seq: 1,
+            review: false,
+            receipt_day: day.to_string(),
+            matched_row_id: None,
+            tolerant_match: false,
+            scanned_rrn: receipt.rrn.clone(),
+            scanned_auth_code: receipt.auth_code.clone(),
+            settlement_rrn: None,
+            duplicate_of: None,
+            later_reading_json: None,
+        };
+        crate::reconcile::certain_existing_payment(&probe, &candidates, &cfg).cloned()
+    }
+
+    async fn vendor_may_see_terminal(&self, client: &ClientRecord, terminal_id: &str) -> bool {
+        match self.config.terminal(terminal_id).await {
+            Ok(terminal) => self.vendor_allows(client, &terminal).await,
+            Err(_) => false,
         }
     }
 

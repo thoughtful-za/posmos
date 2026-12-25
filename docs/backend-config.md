@@ -265,6 +265,19 @@ Matching thresholds are config values on `GLOBAL`/`FLAGS`:
 `match_nearby_days` (default 2), and `settlement_overdue_hours` (default 48).
 A close rrn is required. Terminal and amount alone never confirm a payment.
 
+The UTI is the main scan-time evidence that two readings are the same slip.
+A UUID UTI may differ by at most `uti_max_edits` (default 2) after look-alike
+folding. A UTI that is not a UUID matches only when the text is equal.
+Clearly different UUID UTIs are different payments.
+
+A slip can still receive a second `payment_id` when both readings have UTIs
+that differ by more than `uti_max_edits`, when a non-UUID UTI is misread, or
+when two scans of the same slip are stored at the same moment before either
+is visible. After the day is complete, the earliest scan keeps the settlement
+row and the later payment becomes `failed` with reason `duplicate`.
+`duplicate_of` names the confirmed original when both terminals belong to the
+vendor receiving the callback or scan response. `/check` never returns it.
+
 A settlement row that no scan matches is stored and left unused. It creates
 no payment, sends no callback, raises no alarm, and does not enter review. A
 later scan can still confirm against it. Unmatched rows do not stop a day

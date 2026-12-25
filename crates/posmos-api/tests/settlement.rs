@@ -37,6 +37,8 @@ fn loaded_scan(eligible: bool) -> ScanRecord {
         scanned_rrn: "123456789012".into(),
         scanned_auth_code: "A1B2C3".into(),
         settlement_rrn: None,
+        duplicate_of: None,
+        later_reading_json: None,
     }
 }
 
@@ -99,6 +101,22 @@ async fn amount_mismatch_and_debit_do_not_confirm() {
     let mut bad = credit_row();
     bad.amount_cents = 100;
     ingest(&backend, vec![bad]).await;
+    assert_eq!(
+        backend.stored_scan("dedup-demo-1").unwrap().check_status,
+        CheckStatus::Loaded
+    );
+    posmos_api::settlement::complete_day(
+        &backend,
+        &backend,
+        &backend,
+        &backend,
+        &backend,
+        "2026-11-05",
+        1,
+        100,
+    )
+    .await
+    .unwrap();
     let failed = backend.stored_scan("dedup-demo-1").unwrap();
     assert_eq!(failed.check_status, CheckStatus::Failed);
     assert_eq!(failed.failure_reason.as_deref(), Some("amount_mismatch"));
@@ -135,6 +153,18 @@ async fn changed_failure_reason_sends_once() {
     let mut bad = credit_row();
     bad.amount_cents = 100;
     ingest(&backend, vec![bad.clone()]).await;
+    posmos_api::settlement::complete_day(
+        &backend,
+        &backend,
+        &backend,
+        &backend,
+        &backend,
+        "2026-11-05",
+        1,
+        100,
+    )
+    .await
+    .unwrap();
     let after_mismatch = backend.callback_count();
     ingest(&backend, vec![bad]).await;
     assert_eq!(backend.callback_count(), after_mismatch);
@@ -241,7 +271,7 @@ async fn unscanned_row_stays_silent_and_does_not_block_complete() {
     .unwrap();
     assert_eq!(backend.scan_count(), 0);
     assert_eq!(backend.callback_count(), 0);
-    let rows = posmos_api::store::SettlementStore::list_all(&backend)
+    let rows = posmos_api::store::SettlementStore::list_by_day(&backend, "2026-11-05")
         .await
         .unwrap();
     assert_eq!(rows.len(), 1);
@@ -265,6 +295,98 @@ async fn later_scan_confirms_against_unused_row() {
     .await
     .unwrap();
     backend.insert_legacy_scan(loaded_scan(true));
+    posmos_api::settlement::reconcile_scan(
+        &backend,
+        &backend,
+        &backend,
+        &backend,
+        &backend,
+        &backend.stored_scan("dedup-demo-1").unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        backend.stored_scan("dedup-demo-1").unwrap().check_status,
+        CheckStatus::Confirmed
+    );
+}
+
+#[tokio::test]
+async fn incomplete_day_does_not_fail_payments() {
+    let backend = MemoryBackend::demo();
+    backend.insert_legacy_scan(loaded_scan(true));
+    let mut other = loaded_scan(true);
+    other.dedup_key = "dedup-demo-2".into();
+    other.internal_id = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee".into();
+    other.uti = "12345678-9012-4aaa-8000-000000000002".into();
+    other.rrn = "999999999999".into();
+    backend.insert_legacy_scan(other);
+    posmos_api::settlement::reconcile_scan(
+        &backend,
+        &backend,
+        &backend,
+        &backend,
+        &backend,
+        &backend.stored_scan("dedup-demo-2").unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        backend.stored_scan("dedup-demo-2").unwrap().check_status,
+        CheckStatus::Loaded
+    );
+}
+
+#[tokio::test]
+async fn three_payments_for_one_slip_point_at_the_original() {
+    let backend = MemoryBackend::demo();
+    let mut first = loaded_scan(true);
+    first.scanned_at = "2026-11-05T12:00:00Z".into();
+    backend.insert_legacy_scan(first);
+    let mut second = loaded_scan(true);
+    second.dedup_key = "dedup-demo-b".into();
+    second.internal_id = "bbbbbbbb-bbbb-4ccc-8ddd-eeeeeeeeeeee".into();
+    second.scanned_at = "2026-11-05T12:01:00Z".into();
+    backend.insert_legacy_scan(second);
+    let mut third = loaded_scan(true);
+    third.dedup_key = "dedup-demo-c".into();
+    third.internal_id = "cccccccc-bbbb-4ccc-8ddd-eeeeeeeeeeee".into();
+    third.scanned_at = "2026-11-05T12:02:00Z".into();
+    backend.insert_legacy_scan(third);
+    ingest(&backend, vec![credit_row()]).await;
+    posmos_api::settlement::complete_day(
+        &backend,
+        &backend,
+        &backend,
+        &backend,
+        &backend,
+        "2026-11-05",
+        1,
+        18750,
+    )
+    .await
+    .unwrap();
+    let original = backend.stored_scan("dedup-demo-1").unwrap();
+    assert_eq!(original.check_status, CheckStatus::Confirmed);
+    for key in ["dedup-demo-b", "dedup-demo-c"] {
+        let dup = backend.stored_scan(key).unwrap();
+        assert_eq!(dup.check_status, CheckStatus::Failed);
+        assert_eq!(dup.failure_reason.as_deref(), Some("duplicate"));
+        assert_eq!(
+            dup.duplicate_of.as_deref(),
+            Some(original.internal_id.as_str())
+        );
+    }
+}
+
+#[tokio::test]
+async fn misread_date_can_match_a_nearby_day() {
+    let backend = MemoryBackend::demo();
+    let mut scan = loaded_scan(true);
+    scan.date_time = "2026-11-06T14:07:36".into();
+    scan.receipt_day = "2026-11-06".into();
+    backend.insert_legacy_scan(scan);
+    ingest(&backend, vec![credit_row()]).await;
     posmos_api::settlement::reconcile_scan(
         &backend,
         &backend,

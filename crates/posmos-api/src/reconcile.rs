@@ -13,6 +13,7 @@ pub struct MatchConfig {
     pub time_window_secs: i64,
     pub min_score: u32,
     pub nearby_days: i64,
+    pub uti_max_edits: u32,
 }
 
 impl Default for MatchConfig {
@@ -28,7 +29,38 @@ impl Default for MatchConfig {
             min_score: 4,
             // A misread date may land on a neighbouring calendar day.
             nearby_days: 2,
+            uti_max_edits: 2,
         }
+    }
+}
+
+pub fn uuid_uti(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    let compact: String = lookalike_canon(trimmed)
+        .chars()
+        .filter(|c| *c != '-')
+        .collect();
+    if compact.len() == 32 && compact.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(compact)
+    } else {
+        None
+    }
+}
+
+/// Same slip when the UTI is the main evidence.
+/// UUID UTIs may differ by at most `uti_max_edits` after look-alike folding.
+/// A UTI that is not a UUID matches only when the trimmed text is equal.
+pub fn same_slip(left: &str, right: &str, cfg: &MatchConfig) -> bool {
+    match (uuid_uti(left), uuid_uti(right)) {
+        (Some(a), Some(b)) => edit_distance(&a, &b) <= cfg.uti_max_edits,
+        _ => left.trim() == right.trim() && !left.trim().is_empty(),
+    }
+}
+
+pub fn clearly_different_uti(left: &str, right: &str, cfg: &MatchConfig) -> bool {
+    match (uuid_uti(left), uuid_uti(right)) {
+        (Some(_), Some(_)) => !same_slip(left, right, cfg),
+        _ => false,
     }
 }
 
@@ -125,26 +157,32 @@ pub fn fit_pair(scan: &ScanRecord, row: &SettlementRecord, cfg: &MatchConfig) ->
     if scan.amount_cents != row.row.amount_cents {
         return PairFit::None;
     }
-    let rrn_edits = edit_distance(&lookalike_canon(&scan.rrn), &lookalike_canon(&row.row.rrn));
-    let rrn_score = if rrn_edits == 0 {
+    let scan_rrn = lookalike_canon(&scan.rrn);
+    let row_rrn = lookalike_canon(&row.row.rrn);
+    let rrn_edits = edit_distance(&scan_rrn, &row_rrn);
+    let lookalike_only = rrn_edits == 0;
+    let rrn_score = if lookalike_only {
         3
     } else if rrn_edits <= cfg.rrn_max_edits {
         2
     } else {
         0
     };
-    let auth_score = match row.row.auth_code.as_deref() {
-        Some(auth) if !auth.is_empty() => {
-            let edits = edit_distance(&lookalike_canon(&scan.auth_code), &lookalike_canon(auth));
-            if edits == 0 {
-                2
-            } else if edits <= cfg.auth_max_edits {
-                1
-            } else {
-                0
-            }
-        }
-        _ => 0,
+    let auth_edits = match row.row.auth_code.as_deref() {
+        Some(auth) if !auth.is_empty() => Some(edit_distance(
+            &lookalike_canon(&scan.auth_code),
+            &lookalike_canon(auth),
+        )),
+        _ => None,
+    };
+    // A clearly different auth code counts against the match.
+    if matches!(auth_edits, Some(edits) if edits > cfg.auth_max_edits) {
+        return PairFit::None;
+    }
+    let auth_score = match auth_edits {
+        Some(0) => 2,
+        Some(_) => 1,
+        None => 0,
     };
     let t_score = time_score(
         &scan.date_time,
@@ -152,9 +190,13 @@ pub fn fit_pair(scan: &ScanRecord, row: &SettlementRecord, cfg: &MatchConfig) ->
         cfg.time_window_secs,
     );
     let score = rrn_score + auth_score + t_score;
-    // A close rrn is required. Auth and time can support that fit, but they
-    // cannot replace the rrn.
-    let clear = rrn_score >= 2 && score >= cfg.min_score;
+    // Look-alike RRN differences may use time as support. A real character
+    // change, such as the next sale's RRN, also needs a matching auth code.
+    let clear = if lookalike_only {
+        score >= cfg.min_score
+    } else {
+        rrn_score >= 2 && auth_score >= 2 && score >= cfg.min_score
+    };
     if clear {
         PairFit::Tolerant { score }
     } else {
@@ -174,18 +216,64 @@ pub enum ScanFit {
     },
     Duplicate {
         source_row_id: String,
+        original_payment_id: String,
     },
     Review,
     None,
 }
 
 /// Choose at most one unused row for a scan. Exact fits beat tolerant fits.
+pub fn slip_original<'a>(
+    scan: &ScanRecord,
+    payments: &'a [ScanRecord],
+    cfg: &MatchConfig,
+) -> Option<&'a ScanRecord> {
+    let mut best: Option<&ScanRecord> = None;
+    for other in payments {
+        if other.internal_id == scan.internal_id {
+            continue;
+        }
+        if other.check_status == crate::models::CheckStatus::Rejected {
+            continue;
+        }
+        if other.failure_reason.as_deref() == Some("duplicate") {
+            continue;
+        }
+        if !same_slip(&scan.uti, &other.uti, cfg) {
+            continue;
+        }
+        let earlier = other.scanned_at < scan.scanned_at
+            || (other.scanned_at == scan.scanned_at && other.internal_id < scan.internal_id);
+        if !earlier {
+            continue;
+        }
+        if best
+            .map(|current| {
+                other.scanned_at < current.scanned_at
+                    || (other.scanned_at == current.scanned_at
+                        && other.internal_id < current.internal_id)
+            })
+            .unwrap_or(true)
+        {
+            best = Some(other);
+        }
+    }
+    best
+}
+
 pub fn choose_row(
     scan: &ScanRecord,
     rows: &[SettlementRecord],
+    payments: &[ScanRecord],
     cfg: &MatchConfig,
     allow_nearby_days: bool,
 ) -> ScanFit {
+    if let Some(original) = slip_original(scan, payments, cfg) {
+        return ScanFit::Duplicate {
+            source_row_id: original.matched_row_id.clone().unwrap_or_default(),
+            original_payment_id: original.internal_id.clone(),
+        };
+    }
     let scan_day = receipt_day(&scan.date_time);
     let mut exact = Vec::new();
     let mut mismatch = Vec::new();
@@ -193,14 +281,8 @@ pub fn choose_row(
     for row in rows {
         if let Some(owner) = &row.matched_internal_id {
             if owner != &scan.internal_id {
-                if matches!(
-                    fit_pair(scan, row, cfg),
-                    PairFit::Exact | PairFit::Tolerant { .. }
-                ) {
-                    return ScanFit::Duplicate {
-                        source_row_id: row.row.source_row_id.clone(),
-                    };
-                }
+                // A row held by a different slip is left alone. Same-slip
+                // duplicates are decided above from the earlier payment.
                 continue;
             }
         }
@@ -270,40 +352,25 @@ pub fn certain_existing_payment<'a>(
 ) -> Option<&'a ScanRecord> {
     let mut hits = Vec::new();
     for scan in existing {
-        if scan.internal_id == incoming.internal_id {
-            continue;
-        }
-        if scan.terminal_id != incoming.terminal_id || scan.amount_cents != incoming.amount_cents {
-            continue;
-        }
         if scan.check_status == crate::models::CheckStatus::Rejected {
             continue;
         }
-        let fake_row = SettlementRecord {
-            row: crate::models::SettlementRow {
-                source_row_id: scan.internal_id.clone(),
-                terminal_id: scan.terminal_id.clone(),
-                rrn: scan.rrn.clone(),
-                amount_cents: scan.amount_cents,
-                direction: "credit".into(),
-                transaction_time: scan.date_time.clone(),
-                settlement_date: receipt_day(&scan.date_time),
-                auth_code: Some(scan.auth_code.clone()),
-            },
-            matched_internal_id: None,
-            mismatch_reason: None,
-        };
-        match fit_pair(incoming, &fake_row, cfg) {
-            PairFit::Exact => hits.push(scan),
-            PairFit::Tolerant { score } if score > cfg.min_score => hits.push(scan),
-            _ => {}
+        if scan.failure_reason.as_deref() == Some("duplicate") {
+            continue;
+        }
+        if clearly_different_uti(&incoming.uti, &scan.uti, cfg) {
+            continue;
+        }
+        if same_slip(&incoming.uti, &scan.uti, cfg) {
+            hits.push(scan);
         }
     }
-    if hits.len() == 1 {
-        Some(hits[0])
-    } else {
-        None
-    }
+    hits.sort_by(|a, b| {
+        a.scanned_at
+            .cmp(&b.scanned_at)
+            .then(a.internal_id.cmp(&b.internal_id))
+    });
+    hits.into_iter().next()
 }
 
 pub fn hour_of(date_time: &str) -> u32 {
@@ -348,6 +415,8 @@ mod tests {
             scanned_rrn: rrn.into(),
             scanned_auth_code: auth.into(),
             settlement_rrn: None,
+            duplicate_of: None,
+            later_reading_json: None,
         }
     }
 
@@ -428,7 +497,7 @@ mod tests {
             18750,
             "2026-11-05T14:07:36",
         );
-        match choose_row(&s, &[tolerant, exact], &cfg, false) {
+        match choose_row(&s, &[tolerant, exact], &[], &cfg, false) {
             ScanFit::Confirm {
                 source_row_id,
                 tolerant,
@@ -446,7 +515,7 @@ mod tests {
             "2026-11-05T14:07:36",
         );
         assert!(matches!(
-            choose_row(&s, &[bad], &cfg, false),
+            choose_row(&s, &[bad], &[], &cfg, false),
             ScanFit::AmountMismatch { .. }
         ));
     }
@@ -470,8 +539,66 @@ mod tests {
         );
         let scan = scan("12345678901X", "A1B2C3", 18750, "2026-11-05T14:07:36");
         assert_eq!(
-            choose_row(&scan, &[left, right], &cfg, false),
+            choose_row(&scan, &[left, right], &[], &cfg, false),
             ScanFit::Review
         );
+    }
+
+    #[test]
+    fn neighbouring_rrn_with_different_auth_is_not_a_match() {
+        let cfg = MatchConfig::default();
+        let s = scan("123456789012", "A1B2C3", 18750, "2026-11-05T14:07:36");
+        let neighbour = row(
+            "n",
+            "123456789013",
+            Some("Z9Y8X7"),
+            18750,
+            "2026-11-05T14:10:00",
+        );
+        assert_eq!(fit_pair(&s, &neighbour, &cfg), PairFit::None);
+    }
+
+    #[test]
+    fn own_exact_row_wins_in_either_order() {
+        let cfg = MatchConfig::default();
+        let s = scan("123456789012", "A1B2C3", 18750, "2026-11-05T14:07:36");
+        let mut owned = row(
+            "owned",
+            "12345678901Z",
+            Some("A1B2C3"),
+            18750,
+            "2026-11-05T14:07:36",
+        );
+        owned.matched_internal_id = Some("other-pay".into());
+        let exact = row(
+            "exact",
+            "123456789012",
+            Some("A1B2C3"),
+            18750,
+            "2026-11-05T14:07:36",
+        );
+        for rows in [vec![owned.clone(), exact.clone()], vec![exact, owned]] {
+            match choose_row(&s, &rows, &[], &cfg, false) {
+                ScanFit::Confirm { source_row_id, .. } => assert_eq!(source_row_id, "exact"),
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn uuid_uti_near_match_and_non_uuid_exact_only() {
+        let cfg = MatchConfig::default();
+        assert!(same_slip(
+            "12345678-9012-4aaa-8000-000000000001",
+            "12345678-9012-4aaa-8000-00000000000I",
+            &cfg
+        ));
+        assert!(!same_slip(
+            "12345678-9012-4aaa-8000-000000000001",
+            "12345678-9012-4aaa-8000-000000000999",
+            &cfg
+        ));
+        assert!(same_slip("SALE-1", "SALE-1", &cfg));
+        assert!(!same_slip("SALE-1", "SALE-2", &cfg));
     }
 }
