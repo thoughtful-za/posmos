@@ -40,6 +40,7 @@ fn state() -> (
         MemoryBackend,
         MemoryBackend,
         MemoryBackend,
+        MemoryBackend,
     >,
 ) {
     let mut backend = MemoryBackend::demo();
@@ -55,6 +56,7 @@ fn state() -> (
         deliveries: backend.clone(),
         limits: backend.clone(),
         settlements: backend.clone(),
+        atomic: backend.clone(),
     };
     (backend, api)
 }
@@ -242,6 +244,7 @@ fn open_state() -> (
         MemoryBackend,
         MemoryBackend,
         MemoryBackend,
+        MemoryBackend,
     >,
 ) {
     let mut backend = demo_backend();
@@ -256,6 +259,7 @@ fn open_state() -> (
         deliveries: backend.clone(),
         limits: backend.clone(),
         settlements: backend.clone(),
+        atomic: backend.clone(),
     };
     (backend, api)
 }
@@ -329,6 +333,7 @@ async fn disabled_terminal_rejected_even_when_flag_enabled() {
         deliveries: backend.clone(),
         limits: backend.clone(),
         settlements: backend.clone(),
+        atomic: backend.clone(),
     };
     let body = scan_body();
     let resp = api.handle(signed("POST", "/v1/scans", &body)).await;
@@ -356,6 +361,7 @@ async fn known_terminal_without_webhook_is_stored_without_callback() {
         deliveries: backend.clone(),
         limits: backend.clone(),
         settlements: backend.clone(),
+        atomic: backend.clone(),
     };
     let body = scan_body();
     let resp = api.handle(signed("POST", "/v1/scans", &body)).await;
@@ -645,6 +651,7 @@ async fn other_vendor_scan_omits_duplicate_of() {
         deliveries: backend.clone(),
         limits: backend.clone(),
         settlements: backend.clone(),
+        atomic: backend.clone(),
     };
     let first = api.handle(signed("POST", "/v1/scans", &scan_body())).await;
     let original = serde_json::from_slice::<Value>(&first.body).unwrap()["payment_id"]
@@ -748,6 +755,7 @@ async fn vendor_key_cannot_submit_another_vendors_terminal() {
         deliveries: backend.clone(),
         limits: backend.clone(),
         settlements: backend.clone(),
+        atomic: backend.clone(),
     };
     let body = unknown_terminal_body("TERM-DEMO-002");
     let ts = chrono::Utc::now().timestamp().to_string();
@@ -845,6 +853,7 @@ fn api_for(
     MemoryBackend,
     MemoryBackend,
     MemoryBackend,
+    MemoryBackend,
 > {
     ApiState {
         config: backend.clone(),
@@ -854,7 +863,8 @@ fn api_for(
         queue: backend.clone(),
         deliveries: backend.clone(),
         limits: backend.clone(),
-        settlements: backend,
+        settlements: backend.clone(),
+        atomic: backend,
     }
 }
 
@@ -1093,6 +1103,7 @@ async fn duplicate_of_confirmed_payment_returns_confirmed_status() {
         backend.as_ref(),
         backend.as_ref(),
         backend.as_ref(),
+        backend.as_ref(),
         vec![posmos_api::models::SettlementRow {
             source_row_id: "row-demo-1".into(),
             terminal_id: stored.terminal_id.clone(),
@@ -1224,6 +1235,65 @@ async fn other_vendor_same_slip_does_not_reveal_payment_id() {
     assert_eq!(v["reason"], "terminal_not_allowed");
     assert!(v["payment_id"].is_null());
     assert_eq!(backend.scan_count(), 1);
+}
+
+#[tokio::test]
+async fn rejected_scan_is_not_a_payment_on_check() {
+    let (backend, api) = state();
+    let mut scan = posmos_api::models::ScanRecord {
+        dedup_key: "dedup-rejected".into(),
+        internal_id: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee".into(),
+        terminal_id: "TERM-DEMO-001".into(),
+        amount_cents: 12550,
+        currency: "XXX".into(),
+        scanned_at: "2026-12-21T00:01:02Z".into(),
+        outcome: posmos_api::models::ScanOutcome::Rejected,
+        date_time: "2026-12-20T23:59:01".into(),
+        uti: "12345678-9012-4aaa-8000-000000000001".into(),
+        rrn: "123456789012".into(),
+        auth_code: "A1B2C3".into(),
+        response_code: "00".into(),
+        masked_pan_last4: None,
+        tsn: None,
+        profile_id: "emv-thermal-v1".into(),
+        video_object_key: None,
+        terminal_known: true,
+        check_status: posmos_api::models::CheckStatus::Rejected,
+        vendor_id: Some("vendor-demo-a".into()),
+        confirmed_at: None,
+        callbacks_eligible: false,
+        failure_reason: None,
+        settled_amount_cents: None,
+        event_seq: 1,
+        review: false,
+        receipt_day: "2026-12-20".into(),
+        matched_row_id: None,
+        tolerant_match: false,
+        scanned_rrn: "123456789012".into(),
+        scanned_auth_code: "A1B2C3".into(),
+        settlement_rrn: None,
+        duplicate_of: None,
+        later_reading_json: None,
+    };
+    backend.insert_legacy_scan(scan.clone());
+    let resp = api
+        .handle(check_req(
+            "/check/aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+            "198.51.100.40",
+        ))
+        .await;
+    assert_eq!(resp.status, 404);
+    scan.internal_id = "bbbbbbbb-bbbb-4ccc-8ddd-eeeeeeeeeeee".into();
+}
+
+#[tokio::test]
+async fn check_ignores_forged_forwarding_headers() {
+    let (_b, api) = state();
+    let mut req = check_req("/check/not-a-uuid", "198.51.100.50");
+    req.headers
+        .insert("x-forwarded-for".into(), "203.0.113.99".into());
+    let resp = api.handle(req).await;
+    assert_eq!(resp.status, 404);
 }
 
 #[tokio::test]

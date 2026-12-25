@@ -10,8 +10,8 @@ use crate::models::{
     VendorKey, VendorRecord,
 };
 use crate::store::{
-    CallbackQueue, ConfigStore, DeliveryStore, FaultStore, LimitStore, MediaStore, ScanInsert,
-    ScanStore, SettlementInsert, SettlementStore, StoreError,
+    AtomicStore, CallbackQueue, ConfigStore, DeliveryStore, FaultStore, LimitStore, MediaStore,
+    ScanInsert, ScanStore, SettlementInsert, SettlementStore, StoreError,
 };
 
 /// In-memory stores for unit tests. Never used in production.
@@ -334,11 +334,31 @@ impl ScanStore for MemoryBackend {
             .collect())
     }
 
-    async fn save_scan(&self, record: &ScanRecord) -> Result<(), StoreError> {
-        self.scans
-            .lock()
-            .map_err(|_| StoreError::Backend)?
-            .insert(record.dedup_key.clone(), record.clone());
+    async fn save_scan(&self, record: &ScanRecord, expected_seq: u64) -> Result<(), StoreError> {
+        let mut scans = self.scans.lock().map_err(|_| StoreError::Backend)?;
+        let current = scans
+            .get(&record.dedup_key)
+            .cloned()
+            .ok_or(StoreError::NotFound)?;
+        if current.event_seq != expected_seq {
+            return Err(StoreError::Conflict);
+        }
+        if current.check_status == CheckStatus::Confirmed
+            && record.check_status != CheckStatus::Confirmed
+        {
+            return Err(StoreError::Conflict);
+        }
+        let mut next = record.clone();
+        next.masked_pan_last4 = current.masked_pan_last4;
+        next.tsn = current.tsn;
+        next.video_object_key = current.video_object_key;
+        if next.duplicate_of.is_none() {
+            next.duplicate_of = current.duplicate_of;
+        }
+        if next.later_reading_json.is_none() {
+            next.later_reading_json = current.later_reading_json;
+        }
+        scans.insert(record.dedup_key.clone(), next);
         Ok(())
     }
 
@@ -417,10 +437,33 @@ impl DeliveryStore for MemoryBackend {
             .map_err(|_| StoreError::Backend)?
             .values()
             .filter(|d| {
-                d.state == crate::models::DeliveryState::Pending && d.next_attempt_at <= now_unix
+                d.state == crate::models::DeliveryState::Pending
+                    && d.next_attempt_at <= now_unix
+                    && d.lease_until <= now_unix
+                    && !d.queued
             })
             .cloned()
             .collect())
+    }
+
+    async fn claim_lease(
+        &self,
+        internal_id: &str,
+        method_id: &str,
+        status: &str,
+        now_unix: i64,
+        lease_until: i64,
+    ) -> Result<bool, StoreError> {
+        let mut map = self.deliveries.lock().map_err(|_| StoreError::Backend)?;
+        let Some(record) = map.get_mut(&delivery_key(internal_id, method_id, status)) else {
+            return Ok(false);
+        };
+        if record.state != crate::models::DeliveryState::Pending || record.lease_until > now_unix {
+            return Ok(false);
+        }
+        record.lease_until = lease_until;
+        record.queued = false;
+        Ok(true)
     }
 
     async fn save(&self, record: &DeliveryRecord) -> Result<(), StoreError> {
@@ -630,6 +673,40 @@ impl MediaStore for MemoryBackend {
             max_bytes,
             object_key: object_key.to_string(),
         })
+    }
+}
+
+#[async_trait]
+impl AtomicStore for MemoryBackend {
+    async fn create_scan_with_deliveries(
+        &self,
+        record: ScanRecord,
+        deliveries: &[DeliveryRecord],
+    ) -> Result<ScanInsert, StoreError> {
+        match ScanStore::put_if_absent(self, record).await? {
+            ScanInsert::Duplicate(existing) => Ok(ScanInsert::Duplicate(existing)),
+            ScanInsert::Created(created) => {
+                DeliveryStore::put_pending(self, deliveries).await?;
+                Ok(ScanInsert::Created(created))
+            }
+        }
+    }
+
+    async fn commit_payment(
+        &self,
+        expected_seq: u64,
+        next: &ScanRecord,
+        claim_row_id: Option<&str>,
+        deliveries: &[DeliveryRecord],
+    ) -> Result<(), StoreError> {
+        if let Some(row_id) = claim_row_id {
+            if !SettlementStore::claim_row(self, row_id, &next.internal_id).await? {
+                return Err(StoreError::Conflict);
+            }
+        }
+        ScanStore::save_scan(self, next, expected_seq).await?;
+        DeliveryStore::put_pending(self, deliveries).await?;
+        Ok(())
     }
 }
 

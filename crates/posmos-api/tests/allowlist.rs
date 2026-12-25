@@ -177,6 +177,46 @@ async fn dns_failure_keeps_last_good_address() {
 }
 
 #[tokio::test]
+async fn malformed_list_keeps_last_good_copy() {
+    let url = "https://allowlists.example.invalid/a.json".to_string();
+    let fetcher = FakeFetch {
+        responses: Mutex::new(HashMap::from([(
+            url.clone(),
+            ListFetch::Body {
+                bytes: br#"["203.0.113.10"]"#.to_vec(),
+                etag: Some("\"v1\"".into()),
+                last_modified: None,
+            },
+        )])),
+        calls: Mutex::new(0),
+    };
+    let dns = FakeDns {
+        answers: Mutex::new(HashMap::new()),
+        calls: Mutex::new(HashMap::new()),
+    };
+    let first = refresh_allow_list(
+        std::slice::from_ref(&url),
+        &AllowListSnapshot::default(),
+        &fetcher,
+        &dns,
+        1_000,
+        3600,
+        30,
+    )
+    .await;
+    fetcher.responses.lock().unwrap().insert(
+        url.clone(),
+        ListFetch::Body {
+            bytes: b"not-json".to_vec(),
+            etag: Some("\"v2\"".into()),
+            last_modified: None,
+        },
+    );
+    let kept = refresh_allow_list(&[url], &first, &fetcher, &dns, 1_400, 3600, 30).await;
+    assert!(ip_allowed(&kept, "203.0.113.10".parse().unwrap()));
+}
+
+#[tokio::test]
 async fn not_modified_keeps_list_and_changed_etag_replaces_it() {
     let url = "https://allowlists.example.invalid/a.json".to_string();
     let fetcher = FakeFetch {

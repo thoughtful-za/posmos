@@ -17,7 +17,23 @@ jobs:
         run: cargo fmt --check
       - name: cargo clippy
         run: cargo clippy --all-targets -- -D warnings
+      - name: start DynamoDB Local
+        run: |
+          bash scripts/start-dynamodb-local.sh > /tmp/dynamodb-local.log 2>&1 &
+          for i in $(seq 1 30); do
+            if curl -s http://127.0.0.1:8000/ >/dev/null; then
+              exit 0
+            fi
+            sleep 1
+          done
+          cat /tmp/dynamodb-local.log
+          exit 1
       - name: cargo test
+        env:
+          DYNAMODB_ENDPOINT: http://127.0.0.1:8000
+          AWS_ACCESS_KEY_ID: local
+          AWS_SECRET_ACCESS_KEY: local
+          AWS_REGION: af-south-1
         run: cargo test --workspace
       - name: receipt parser binary builds
         run: cargo build -p posmos-core --bin parse-receipt

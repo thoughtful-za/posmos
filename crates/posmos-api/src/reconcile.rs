@@ -107,9 +107,10 @@ fn parse_time(raw: &str) -> Option<NaiveDateTime> {
     NaiveDateTime::parse_from_str(raw, "%Y-%m-%dT%H:%M:%S")
         .ok()
         .or_else(|| {
-            chrono::DateTime::parse_from_rfc3339(raw)
-                .ok()
-                .map(|dt| dt.naive_local())
+            chrono::DateTime::parse_from_rfc3339(raw).ok().map(|dt| {
+                let offset = chrono::FixedOffset::east_opt(2 * 3600).expect("SAST");
+                dt.with_timezone(&offset).naive_local()
+            })
         })
         .or_else(|| {
             raw.get(..19)
@@ -233,7 +234,7 @@ pub fn slip_original<'a>(
         if other.internal_id == scan.internal_id {
             continue;
         }
-        if other.check_status == crate::models::CheckStatus::Rejected {
+        if other.check_status != crate::models::CheckStatus::Confirmed {
             continue;
         }
         if other.failure_reason.as_deref() == Some("duplicate") {
@@ -323,13 +324,27 @@ pub fn choose_row(
         let original = payments
             .iter()
             .find(|p| p.internal_id == owner)
-            .and_then(|p| p.duplicate_of.clone())
-            .filter(|id| !id.is_empty())
+            .filter(|p| p.check_status == crate::models::CheckStatus::Confirmed)
+            .map(|p| p.internal_id.clone())
+            .or_else(|| {
+                payments.iter().find_map(|p| {
+                    if p.internal_id == owner {
+                        p.duplicate_of.clone()
+                    } else {
+                        None
+                    }
+                })
+            })
             .unwrap_or(owner);
-        return ScanFit::Duplicate {
-            source_row_id: owned_exact[0].row.source_row_id.clone(),
-            original_payment_id: original,
-        };
+        let confirmed = payments.iter().any(|p| {
+            p.internal_id == original && p.check_status == crate::models::CheckStatus::Confirmed
+        });
+        if confirmed {
+            return ScanFit::Duplicate {
+                source_row_id: owned_exact[0].row.source_row_id.clone(),
+                original_payment_id: original,
+            };
+        }
     }
     if owned_exact.len() > 1 {
         return ScanFit::Review;
@@ -620,7 +635,10 @@ mod tests {
             "2026-11-05T14:07:36",
         );
         owned.matched_internal_id = Some("early-pay".into());
-        match choose_row(&later, &[owned], &[], &cfg, false) {
+        let mut owner = scan("12345678901Z", "A1B2C3", 18750, "2026-11-05T14:07:36");
+        owner.internal_id = "early-pay".into();
+        owner.check_status = CheckStatus::Confirmed;
+        match choose_row(&later, &[owned], &[owner], &cfg, false) {
             ScanFit::Duplicate {
                 original_payment_id,
                 ..

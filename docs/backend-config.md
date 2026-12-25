@@ -191,7 +191,11 @@ backfills a new GSI from attributes already on each item:
    key `rrn`.
 3. Create GSI `receipt_day-index` with partition key `receipt_day`.
 4. Create GSI `uti-index` with partition key `uti`.
-5. Wait until the indexes are `ACTIVE`.
+5. Project every attribute on each scans index.
+6. Wait until the indexes are `ACTIVE`.
+
+Settlement day records use `source_row_id = DAY#<day>`, `day_bucket = DAY`
+and `day = <day>`, with GSI `day-record-index` (`day_bucket`, `day`).
 
 No item rewrite is required. Existing scans count as `loaded` when
 `check_status` is absent. They can be confirmed later and must not trigger
@@ -249,8 +253,10 @@ After the rows for a calendar day are stored, mark that day complete:
 }
 ```
 
-Nothing becomes `failed` unless the day is marked complete and the stored row
-count and credit total agree with those expected values. Exact terminal id,
+Nothing becomes `failed` unless the day is marked complete and the stored rows
+agree with those expected values. `expected_count` is the number of stored
+rows for that calendar day, credit and debit. `expected_total_cents` is the
+sum of `amount_cents` on those same rows. Exact terminal id,
 RRN and amount are tried first. Tolerant matching then allows look-alike
 characters and a small number of other misreads, but the amount must still be
 exact and a clearly different auth code rejects the pair. Confirmed is final.
@@ -276,7 +282,9 @@ Lookups read the compiled snapshot and do not fetch lists or DNS.
 
 ## Callbacks
 
-Receivers get callbacks for `loaded`, `confirmed` and `failed`. A failed
+Receivers get callbacks for `loaded`, `confirmed` and `failed`. Every callback
+includes `paid_at`, the slip date and time as RFC 3339 with `+02:00`, the same
+value `/check` returns. `scanned_at` can fall on a later day. A failed
 callback includes `failure_reason`. If that reason later changes, a new
 failed callback is sent once for the new reason. The same reason is not sent
 twice. For `amount_mismatch`, the signed callback and the authenticated scan
@@ -343,6 +351,9 @@ Every `/v1/*` call except `/v1/health` requires:
    importer for `settlement` and `settlement_complete`. Schedule it every
    minute for allow-list refresh, DNS refresh, and overdue-day logging.
 9. Schedule the callback worker every minute with `{"posmos_job":"sweep"}`.
+   The worker HTTP timeout is 20 seconds. Lambda timeout is 30 seconds, SQS
+   batch size is 1, the delivery lease is 45 seconds, and the queue visibility
+   timeout is 60 seconds. A slow receiver cannot be called twice at once.
 10. Create vendor records with `posmos-vendor`. Leave `AUTH`/`CLIENT` in
     place.
 

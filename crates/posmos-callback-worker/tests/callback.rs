@@ -62,6 +62,8 @@ fn loaded_payload_uses_payment_id_only() {
     assert!(text.contains("payment_id"));
     assert!(!text.contains("internal_id"));
     assert!(text.contains("\"status\":\"loaded\"") || text.contains("\"status\": \"loaded\""));
+    assert!(text.contains("paid_at"));
+    assert!(text.contains("2026-12-20T10:15:32+02:00"));
     assert!(!text.contains("pan"));
     let sig = sign_webhook("demo-callback-secret-not-for-prod", &body);
     assert!(sig.starts_with("sha256="));
@@ -122,8 +124,103 @@ fn private_addresses_are_refused() {
 
 #[test]
 fn overtaken_callback_is_skipped() {
+    let newer = posmos_api::models::DeliveryRecord {
+        internal_id: "11111111-2222-4333-8444-555555555555".into(),
+        method_id: "callback".into(),
+        status: "confirmed#-#3".into(),
+        method_kind: "webhook".into(),
+        dedup_key: "abc".into(),
+        vendor_id: "vendor-demo-a".into(),
+        state: posmos_api::models::DeliveryState::Pending,
+        attempts: 0,
+        last_http_status: None,
+        last_attempt_at: None,
+        delivered_at: None,
+        external_ref: None,
+        next_attempt_at: 0,
+        first_attempt_at: None,
+        created_at: 0,
+        lease_until: 0,
+        queued: false,
+    };
+    assert!(posmos_callback_worker::callback_overtaken(
+        std::slice::from_ref(&newer),
+        "vendor-demo-a",
+        "loaded#-#1",
+        1
+    ));
+    assert!(!posmos_callback_worker::callback_overtaken(
+        &[],
+        "vendor-demo-a",
+        "loaded#-#1",
+        1
+    ));
+}
+
+#[test]
+fn callback_includes_paid_at_across_midnight() {
     let mut record = scan();
-    record.event_seq = 3;
-    assert!(posmos_callback_worker::callback_overtaken(&record, 1));
-    assert!(!posmos_callback_worker::callback_overtaken(&record, 3));
+    record.date_time = "2026-12-20T23:59:01".into();
+    record.scanned_at = "2026-12-21T00:01:02Z".into();
+    let text = String::from_utf8(webhook_payload(&record, "loaded").unwrap()).unwrap();
+    assert!(text.contains("2026-12-20T23:59:01+02:00"));
+    assert!(text.contains("2026-12-21T00:01:02Z"));
+}
+
+#[test]
+fn callback_timeout_lease_and_visibility_fit() {
+    assert_eq!(posmos_callback_worker::CALLBACK_HTTP_TIMEOUT_SECS, 20);
+    const {
+        assert!(
+            posmos_callback_worker::CALLBACK_LEASE_SECS as u64
+                > posmos_callback_worker::CALLBACK_HTTP_TIMEOUT_SECS
+        );
+        assert!(
+            posmos_callback_worker::CALLBACK_LAMBDA_TIMEOUT_SECS
+                > posmos_callback_worker::CALLBACK_HTTP_TIMEOUT_SECS
+        );
+        assert!(
+            posmos_callback_worker::CALLBACK_VISIBILITY_TIMEOUT_SECS
+                > posmos_callback_worker::CALLBACK_LAMBDA_TIMEOUT_SECS
+        );
+    }
+    assert_eq!(posmos_callback_worker::CALLBACK_BATCH_SIZE, 1);
+    assert!(posmos_callback_worker::is_legacy_queue_message(
+        "{\"internal_id\":\"11111111-2222-4333-8444-555555555555\",\"amount_cents\":12550,\"currency\":\"XXX\",\"terminal_id\":\"TERM-DEMO-001\",\"scanned_at\":\"2026-12-20T10:15:32Z\"}"
+    ));
+}
+
+#[test]
+fn retry_window_is_twenty_four_hours() {
+    let mut record = posmos_api::models::DeliveryRecord {
+        internal_id: "11111111-2222-4333-8444-555555555555".into(),
+        method_id: "callback".into(),
+        status: "loaded#-#1".into(),
+        method_kind: "webhook".into(),
+        dedup_key: "abc".into(),
+        vendor_id: "vendor-demo-a".into(),
+        state: posmos_api::models::DeliveryState::Pending,
+        attempts: 3,
+        last_http_status: Some(500),
+        last_attempt_at: None,
+        delivered_at: None,
+        external_ref: None,
+        next_attempt_at: 0,
+        first_attempt_at: Some(1_000),
+        created_at: 1_000,
+        lease_until: 0,
+        queued: false,
+    };
+    assert!(!posmos_callback_worker::retry_window_exhausted(
+        &record,
+        1_000 + 24 * 60 * 60 - 1
+    ));
+    assert!(posmos_callback_worker::retry_window_exhausted(
+        &record,
+        1_000 + 24 * 60 * 60
+    ));
+    record.first_attempt_at = None;
+    assert!(!posmos_callback_worker::retry_window_exhausted(
+        &record, 9_999_999
+    ));
 }

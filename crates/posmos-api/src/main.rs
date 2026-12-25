@@ -33,13 +33,25 @@ async fn main() -> Result<(), Error> {
 
     let state = Arc::new(ApiState {
         config: Arc::new(AwsConfigStore::new(dynamo.clone(), config_table)),
-        scans: Arc::new(AwsScanStore::new(dynamo.clone(), scans_table)),
+        scans: Arc::new(AwsScanStore::new(dynamo.clone(), scans_table.clone())),
         faults: Arc::new(AwsFaultStore::new(dynamo.clone(), faults_table)),
         media: Arc::new(AwsMediaStore::new(s3, media_bucket)),
         queue: Arc::new(AwsCallbackQueue::new(sqs, callbacks_queue)),
-        deliveries: Arc::new(AwsDeliveryStore::new(dynamo.clone(), deliveries_table)),
+        deliveries: Arc::new(AwsDeliveryStore::new(
+            dynamo.clone(),
+            deliveries_table.clone(),
+        )),
         limits: Arc::new(AwsLimitStore::new(dynamo.clone(), limits_table)),
-        settlements: Arc::new(AwsSettlementStore::new(dynamo, settlement_table)),
+        settlements: Arc::new(AwsSettlementStore::new(
+            dynamo.clone(),
+            settlement_table.clone(),
+        )),
+        atomic: Arc::new(posmos_api::aws::AwsAtomicStore::new(
+            dynamo,
+            scans_table,
+            settlement_table,
+            deliveries_table,
+        )),
     });
 
     run(service_fn(move |req: Request| {
@@ -50,8 +62,8 @@ async fn main() -> Result<(), Error> {
 }
 
 #[allow(clippy::type_complexity)]
-async fn dispatch<C, S, F, M, Q, D, L, T>(
-    state: Arc<ApiState<C, S, F, M, Q, D, L, T>>,
+async fn dispatch<C, S, F, M, Q, D, L, T, A>(
+    state: Arc<ApiState<C, S, F, M, Q, D, L, T, A>>,
     req: Request,
 ) -> Result<Response<Body>, Error>
 where
@@ -63,6 +75,7 @@ where
     D: posmos_api::store::DeliveryStore,
     L: posmos_api::store::LimitStore,
     T: posmos_api::store::SettlementStore,
+    A: posmos_api::store::AtomicStore,
 {
     let method = req.method().as_str().to_string();
     let path = req.uri().path().to_string();

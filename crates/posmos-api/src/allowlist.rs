@@ -100,13 +100,11 @@ fn hostname_ok(host: &str) -> bool {
         && host.contains('.')
 }
 
-pub fn parse_allow_list_body(bytes: &[u8]) -> Vec<String> {
+pub fn parse_allow_list_body(bytes: &[u8]) -> Option<Vec<String>> {
     let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes) else {
-        return Vec::new();
+        return None;
     };
-    let Some(items) = value.as_array() else {
-        return Vec::new();
-    };
+    let items = value.as_array()?;
     let mut out = Vec::new();
     for item in items {
         let Some(text) = item.as_str() else {
@@ -116,7 +114,7 @@ pub fn parse_allow_list_body(bytes: &[u8]) -> Vec<String> {
             out.push(text.trim().to_string());
         }
     }
-    out
+    Some(out)
 }
 
 pub fn compile_cidrs(entries: &[String], hosts: &[StoredHostResolution]) -> Vec<String> {
@@ -242,14 +240,21 @@ where
                     }
                     continue;
                 }
-                lists.push(StoredAllowList {
-                    url: url.clone(),
-                    etag,
-                    last_modified,
-                    entries: parse_allow_list_body(&bytes),
-                    checked_at: now,
-                    fetched_at: now,
-                });
+                match parse_allow_list_body(&bytes) {
+                    Some(entries) => lists.push(StoredAllowList {
+                        url: url.clone(),
+                        etag,
+                        last_modified,
+                        entries,
+                        checked_at: now,
+                        fetched_at: now,
+                    }),
+                    None => {
+                        if let Some(kept) = keep_list_if_fresh(prev, now, max_age_secs) {
+                            lists.push(kept);
+                        }
+                    }
+                }
             }
             Err(_) => {
                 if let Some(kept) = keep_list_if_fresh(prev, now, max_age_secs) {
@@ -336,7 +341,7 @@ fn keep_list_if_fresh(
 }
 
 pub struct HttpListFetcher {
-    client: reqwest::Client,
+    _client: reqwest::Client,
 }
 
 impl HttpListFetcher {
@@ -347,7 +352,7 @@ impl HttpListFetcher {
             .https_only(true)
             .build()
             .map_err(|_| StoreError::Backend)?;
-        Ok(Self { client })
+        Ok(Self { _client: client })
     }
 }
 
@@ -362,14 +367,33 @@ impl ListFetcher for HttpListFetcher {
         if !url.starts_with("https://") {
             return Err(StoreError::Backend);
         }
-        let mut req = self.client.get(url);
+        let parsed = url::Url::parse(url).map_err(|_| StoreError::Backend)?;
+        let host = parsed.host_str().ok_or(StoreError::Backend)?.to_string();
+        let mut addrs = Vec::new();
+        let lookup = tokio::net::lookup_host((host.as_str(), 443))
+            .await
+            .map_err(|_| StoreError::Backend)?;
+        for addr in lookup {
+            addrs.push(addr.ip());
+        }
+        if addrs.is_empty() || !addrs.iter().copied().all(crate::ip::is_public_ip) {
+            return Err(StoreError::Backend);
+        }
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .redirect(reqwest::redirect::Policy::none())
+            .https_only(true)
+            .resolve(&host, std::net::SocketAddr::new(addrs[0], 443))
+            .build()
+            .map_err(|_| StoreError::Backend)?;
+        let mut req = client.get(url);
         if let Some(tag) = etag {
             req = req.header("If-None-Match", tag);
         }
         if let Some(lm) = last_modified {
             req = req.header("If-Modified-Since", lm);
         }
-        let response = req.send().await.map_err(|_| StoreError::Backend)?;
+        let mut response = req.send().await.map_err(|_| StoreError::Backend)?;
         if response.status().as_u16() == 304 {
             return Ok(ListFetch::NotModified);
         }
@@ -386,12 +410,15 @@ impl ListFetcher for HttpListFetcher {
             .get("last-modified")
             .and_then(|v| v.to_str().ok())
             .map(|s| s.to_string());
-        let bytes = response.bytes().await.map_err(|_| StoreError::Backend)?;
-        if bytes.len() > ALLOW_LIST_MAX_BYTES {
-            return Err(StoreError::Backend);
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|_| StoreError::Backend)? {
+            if bytes.len() + chunk.len() > ALLOW_LIST_MAX_BYTES {
+                return Err(StoreError::Backend);
+            }
+            bytes.extend_from_slice(&chunk);
         }
         Ok(ListFetch::Body {
-            bytes: bytes.to_vec(),
+            bytes,
             etag,
             last_modified,
         })

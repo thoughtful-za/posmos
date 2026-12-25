@@ -1,14 +1,16 @@
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 
 use chrono::Utc;
 use lambda_runtime::{run, service_fn, Error, LambdaEvent};
 use posmos_api::aws::{AwsCallbackQueue, AwsConfigStore, AwsDeliveryStore, AwsScanStore};
+use posmos_api::ip::is_public_ip;
 use posmos_api::models::{DeliveryRecord, DeliveryState};
 use posmos_api::store::{CallbackQueue, ConfigStore, DeliveryStore, ScanStore};
 use posmos_callback_worker::{
-    delivery_succeeded, https_webhook_ok, next_backoff_secs, resolved_ips_are_public,
-    retry_window_exhausted, should_skip_send, sign_webhook, webhook_host, webhook_payload,
-    BatchItemFailure, CallbackMessage, SqsBatchResponse, SqsEvent,
+    callback_overtaken, delivery_not_due, delivery_succeeded, https_webhook_ok,
+    is_legacy_queue_message, next_backoff_secs, retry_window_exhausted, should_skip_send,
+    sign_webhook, webhook_host, webhook_payload, BatchItemFailure, CallbackMessage,
+    SqsBatchResponse, SqsEvent, CALLBACK_HTTP_TIMEOUT_SECS, CALLBACK_LEASE_SECS,
 };
 use serde_json::Value;
 
@@ -21,26 +23,18 @@ async fn main() -> Result<(), Error> {
         .without_time()
         .init();
 
-    let http = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(8))
-        .redirect(reqwest::redirect::Policy::none())
-        .https_only(true)
-        .build()
-        .map_err(|e| Error::from(e.to_string()))?;
-
-    run(service_fn(move |event: LambdaEvent<Value>| {
-        let http = http.clone();
-        async move { handle(event, http).await }
+    run(service_fn(move |event: LambdaEvent<Value>| async move {
+        handle(event).await
     }))
     .await
 }
 
-async fn handle(event: LambdaEvent<Value>, http: reqwest::Client) -> Result<Value, Error> {
+async fn handle(event: LambdaEvent<Value>) -> Result<Value, Error> {
     if event.payload.get("Records").is_some() {
         let sqs: SqsEvent = serde_json::from_value(event.payload)?;
         let mut failures = Vec::new();
         for record in sqs.records {
-            if process_body(&http, &record.body).await.is_err() {
+            if process_body(&record.body).await.is_err() {
                 tracing::warn!(message_id = %record.message_id, "callback delivery failed");
                 failures.push(BatchItemFailure {
                     item_identifier: record.message_id,
@@ -105,29 +99,43 @@ async fn stores() -> Result<
     ))
 }
 
-async fn process_body(http: &reqwest::Client, body: &str) -> Result<(), ()> {
-    let msg: CallbackMessage = serde_json::from_str(body).map_err(|_| ())?;
+async fn process_body(body: &str) -> Result<(), ()> {
+    if is_legacy_queue_message(body) {
+        tracing::info!(
+            reason = "legacy_queue_message",
+            "dropped old callback message"
+        );
+        return Ok(());
+    }
+    let msg: CallbackMessage = match serde_json::from_str(body) {
+        Ok(msg) => msg,
+        Err(_) => {
+            tracing::info!(
+                reason = "unreadable_queue_message",
+                "dropped callback message"
+            );
+            return Ok(());
+        }
+    };
     let (status, _reason, seq) = posmos_callback_worker::parse_delivery_status(&msg.status);
-    deliver(
-        http,
-        &msg.internal_id,
-        &msg.method_id,
-        &msg.status,
-        &status,
-        seq,
-    )
-    .await
+    deliver(&msg.internal_id, &msg.method_id, &msg.status, &status, seq).await
+}
+
+async fn defer(deliveries: &AwsDeliveryStore, record: &mut DeliveryRecord, secs: i64) {
+    record.queued = false;
+    record.lease_until = 0;
+    record.next_attempt_at = Utc::now().timestamp() + secs;
+    let _ = deliveries.save(record).await;
 }
 
 async fn deliver(
-    http: &reqwest::Client,
     payment_id: &str,
     method_id: &str,
     delivery_key: &str,
     status: &str,
     queued_seq: u64,
 ) -> Result<(), ()> {
-    let (config, scans, deliveries, queue) = stores().await.map_err(|_| ())?;
+    let (config, scans, deliveries, _queue) = stores().await.map_err(|_| ())?;
     let mut record = deliveries
         .get(payment_id, method_id, delivery_key)
         .await
@@ -135,37 +143,87 @@ async fn deliver(
     if should_skip_send(&record) {
         return Ok(());
     }
+    let now = Utc::now().timestamp();
+    if delivery_not_due(&record, now) {
+        record.queued = false;
+        deliveries.save(&record).await.map_err(|_| ())?;
+        return Ok(());
+    }
+    if !deliveries
+        .claim_lease(
+            payment_id,
+            method_id,
+            delivery_key,
+            now,
+            now + CALLBACK_LEASE_SECS,
+        )
+        .await
+        .map_err(|_| ())?
+    {
+        return Ok(());
+    }
+    record.lease_until = now + CALLBACK_LEASE_SECS;
+    record.queued = false;
     let scan_now = scans.get_by_internal_id(payment_id).await.map_err(|_| ())?;
-    if posmos_callback_worker::callback_overtaken(&scan_now, queued_seq) {
-        record.state = DeliveryState::Delivered;
+    let existing = deliveries.list_for_scan(payment_id).await.map_err(|_| ())?;
+    if callback_overtaken(&existing, &record.vendor_id, delivery_key, queued_seq) {
+        record.state = DeliveryState::Skipped;
+        record.lease_until = 0;
         deliveries.save(&record).await.map_err(|_| ())?;
         return Ok(());
     }
     let vendor = config.vendor(&record.vendor_id).await.map_err(|_| ())?;
     if !vendor.enabled {
-        // Hold without consuming the retry window. Sweep will try again.
-        record.queued = false;
-        record.next_attempt_at = Utc::now().timestamp() + 60;
-        deliveries.save(&record).await.map_err(|_| ())?;
+        defer(&deliveries, &mut record, 60).await;
         return Ok(());
     }
     let methods = config.methods(&record.vendor_id).await.map_err(|_| ())?;
-    let method = methods
-        .into_iter()
-        .find(|m| m.method_id == method_id)
-        .ok_or(())?;
+    let method = match methods.into_iter().find(|m| m.method_id == method_id) {
+        Some(method) => method,
+        None => {
+            defer(&deliveries, &mut record, 60).await;
+            return Ok(());
+        }
+    };
     if !https_webhook_ok(&method.webhook_url) {
         tracing::error!(vendor_id = %record.vendor_id, reason = "invalid_callback_config", "callback not sent");
+        defer(&deliveries, &mut record, 300).await;
         return Ok(());
     }
-    let host = webhook_host(&method.webhook_url).ok_or(())?;
-    let addrs = resolve_host(&host).await?;
-    if !resolved_ips_are_public(&addrs) {
+    let host = match webhook_host(&method.webhook_url) {
+        Some(host) => host,
+        None => {
+            defer(&deliveries, &mut record, 300).await;
+            return Ok(());
+        }
+    };
+    let addrs = match resolve_host(&host).await {
+        Ok(addrs) => addrs,
+        Err(_) => {
+            defer(&deliveries, &mut record, 60).await;
+            return Ok(());
+        }
+    };
+    if addrs.is_empty() || !addrs.iter().copied().all(is_public_ip) {
         tracing::error!(vendor_id = %record.vendor_id, reason = "private_callback_host", "callback not sent");
+        defer(&deliveries, &mut record, 300).await;
         return Ok(());
     }
-    let scan = scan_now;
-    let mut scan = scan;
+    let pinned = SocketAddr::new(addrs[0], 443);
+    let http = match reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(CALLBACK_HTTP_TIMEOUT_SECS))
+        .redirect(reqwest::redirect::Policy::none())
+        .https_only(true)
+        .resolve(&host, pinned)
+        .build()
+    {
+        Ok(client) => client,
+        Err(_) => {
+            defer(&deliveries, &mut record, 60).await;
+            return Ok(());
+        }
+    };
+    let mut scan = scan_now;
     if scan.failure_reason.as_deref() == Some("duplicate") {
         if let Some(original_id) = scan.duplicate_of.clone() {
             let visible = match (
@@ -192,12 +250,12 @@ async fn deliver(
     }
     let payload = webhook_payload(&scan, status).map_err(|_| ())?;
     let signature = sign_webhook(&method.webhook_secret, &payload);
-    let now = Utc::now();
+    let now_dt = Utc::now();
     record.attempts = record.attempts.saturating_add(1);
     if record.first_attempt_at.is_none() {
-        record.first_attempt_at = Some(now.timestamp());
+        record.first_attempt_at = Some(now_dt.timestamp());
     }
-    record.last_attempt_at = Some(now.to_rfc3339());
+    record.last_attempt_at = Some(now_dt.to_rfc3339());
     let response = http
         .post(&method.webhook_url)
         .header("content-type", "application/json")
@@ -211,7 +269,8 @@ async fn deliver(
             record.last_http_status = Some(code);
             if delivery_succeeded(code) {
                 record.state = DeliveryState::Delivered;
-                record.delivered_at = Some(now.to_rfc3339());
+                record.delivered_at = Some(now_dt.to_rfc3339());
+                record.lease_until = 0;
                 deliveries.save(&record).await.map_err(|_| ())?;
                 return Ok(());
             }
@@ -220,8 +279,9 @@ async fn deliver(
             record.last_http_status = None;
         }
     }
-    if retry_window_exhausted(&record, now.timestamp()) {
+    if retry_window_exhausted(&record, now_dt.timestamp()) {
         record.state = DeliveryState::Failed;
+        record.lease_until = 0;
         deliveries.save(&record).await.map_err(|_| ())?;
         tracing::error!(
             payment_id,
@@ -233,16 +293,10 @@ async fn deliver(
         return Ok(());
     }
     record.state = DeliveryState::Pending;
-    record.next_attempt_at = now.timestamp() + next_backoff_secs(record.attempts);
+    record.next_attempt_at = now_dt.timestamp() + next_backoff_secs(record.attempts);
     record.queued = false;
+    record.lease_until = 0;
     deliveries.save(&record).await.map_err(|_| ())?;
-    let _ = queue
-        .enqueue(&posmos_api::models::CallbackMessage {
-            internal_id: payment_id.to_string(),
-            method_id: method_id.to_string(),
-            status: delivery_key.to_string(),
-        })
-        .await;
     Ok(())
 }
 
@@ -261,14 +315,24 @@ async fn sweep() -> Result<(), String> {
         .list_due(Utc::now().timestamp())
         .await
         .map_err(|_| "due".to_string())?;
-    for record in due {
-        let _ = queue
+    for mut record in due {
+        if record.queued || record.lease_until > Utc::now().timestamp() {
+            continue;
+        }
+        if queue
             .enqueue(&posmos_api::models::CallbackMessage {
-                internal_id: record.internal_id,
-                method_id: record.method_id,
-                status: record.status,
+                internal_id: record.internal_id.clone(),
+                method_id: record.method_id.clone(),
+                status: record.status.clone(),
             })
-            .await;
+            .await
+            .is_ok()
+        {
+            record.queued = true;
+            let _ = deliveries
+                .mark_queued(&record.internal_id, &record.method_id, &record.status)
+                .await;
+        }
     }
     Ok(())
 }
@@ -283,8 +347,11 @@ async fn resend(payment_id: &str, method_id: &str, status: &str) -> Result<(), S
         return Err("not failed".into());
     }
     record.state = DeliveryState::Pending;
+    record.attempts = 0;
+    record.first_attempt_at = None;
     record.next_attempt_at = Utc::now().timestamp();
     record.queued = false;
+    record.lease_until = 0;
     deliveries
         .save(&record)
         .await

@@ -40,12 +40,14 @@ async fn run() -> Result<(), String> {
         "show" => show(&dynamo, &table, &args).await,
         "list-review" => list_review().await,
         "settle-review" => settle_review_cmd(&args).await,
+        "revoke-key" => revoke_key(&dynamo, &table, &args).await,
+        "set-max-age" => set_max_age(&dynamo, &table, &args).await,
         _ => Err(usage()),
     }
 }
 
 fn usage() -> String {
-    "usage: posmos-vendor <create|rotate-key|rotate-callback-secret|add-terminal|move-terminal|remove-terminal|set-callback|clear-callback|enable|disable|show|list-review|settle-review> ...".into()
+    "usage: posmos-vendor <create|rotate-key|revoke-key|rotate-callback-secret|add-terminal|move-terminal|remove-terminal|set-callback|clear-callback|set-max-age|enable|disable|show|list-review|settle-review> ...".into()
 }
 
 async fn list_review() -> Result<(), String> {
@@ -86,11 +88,20 @@ async fn settle_review_cmd(args: &[String]) -> Result<(), String> {
     let shared = aws_config::load_from_env().await;
     let dynamo = aws_sdk_dynamodb::Client::new(&shared);
     let sqs = aws_sdk_sqs::Client::new(&shared);
+    let settlement_table =
+        env::var("SETTLEMENT_TABLE").map_err(|_| "SETTLEMENT_TABLE is required".to_string())?;
     posmos_api::settlement::settle_review(
-        &posmos_api::aws::AwsScanStore::new(dynamo.clone(), scans_table),
+        &posmos_api::aws::AwsScanStore::new(dynamo.clone(), scans_table.clone()),
+        &posmos_api::aws::AwsSettlementStore::new(dynamo.clone(), settlement_table.clone()),
         &posmos_api::aws::AwsConfigStore::new(dynamo.clone(), config_table),
-        &posmos_api::aws::AwsDeliveryStore::new(dynamo, deliveries_table),
+        &posmos_api::aws::AwsDeliveryStore::new(dynamo.clone(), deliveries_table.clone()),
         &posmos_api::aws::AwsCallbackQueue::new(sqs, queue_url),
+        &posmos_api::aws::AwsAtomicStore::new(
+            dynamo,
+            scans_table,
+            settlement_table,
+            deliveries_table,
+        ),
         &payment_id,
         confirm,
     )
@@ -274,7 +285,11 @@ async fn set_callback(
         return Err("set a callback secret before the callback URL".into());
     }
     let status_list = if statuses.is_empty() {
-        vec!["loaded".to_string(), "confirmed".to_string()]
+        vec![
+            "loaded".to_string(),
+            "confirmed".to_string(),
+            "failed".to_string(),
+        ]
     } else {
         statuses.iter().map(|s| s.as_str().to_string()).collect()
     };
@@ -469,6 +484,95 @@ async fn list_keys(
         .collect())
 }
 
+async fn revoke_key(
+    dynamo: &aws_sdk_dynamodb::Client,
+    table: &str,
+    args: &[String],
+) -> Result<(), String> {
+    let vendor_id = flag(args, "--id").ok_or("--id is required")?;
+    let key_id = flag(args, "--key-id").ok_or("--key-id is required")?;
+    validate_vendor_id(&vendor_id).map_err(err)?;
+    dynamo
+        .transact_write_items()
+        .transact_items(
+            aws_sdk_dynamodb::types::TransactWriteItem::builder()
+                .update(
+                    aws_sdk_dynamodb::types::Update::builder()
+                        .table_name(table)
+                        .key("pk", AttributeValue::S(format!("VENDOR#{vendor_id}")))
+                        .key("sk", AttributeValue::S(format!("KEY#{key_id}")))
+                        .update_expression("SET enabled = :e")
+                        .expression_attribute_values(":e", AttributeValue::Bool(false))
+                        .build()
+                        .map_err(|_| "could not revoke key".to_string())?,
+                )
+                .build(),
+        )
+        .transact_items(
+            aws_sdk_dynamodb::types::TransactWriteItem::builder()
+                .update(
+                    aws_sdk_dynamodb::types::Update::builder()
+                        .table_name(table)
+                        .key("pk", AttributeValue::S("AUTH".into()))
+                        .key(
+                            "sk",
+                            AttributeValue::S(format!("VENDORKEY#{key_id}-{vendor_id}")),
+                        )
+                        .update_expression("SET enabled = :e")
+                        .expression_attribute_values(":e", AttributeValue::Bool(false))
+                        .build()
+                        .map_err(|_| "could not revoke key".to_string())?,
+                )
+                .build(),
+        )
+        .send()
+        .await
+        .map_err(|_| "could not revoke key".to_string())?;
+    println!("revoked key {key_id} for {vendor_id}");
+    Ok(())
+}
+
+async fn set_max_age(
+    dynamo: &aws_sdk_dynamodb::Client,
+    table: &str,
+    args: &[String],
+) -> Result<(), String> {
+    let vendor_id = flag(args, "--id").ok_or("--id is required")?;
+    validate_vendor_id(&vendor_id).map_err(err)?;
+    if has_flag(args, "--clear") {
+        dynamo
+            .update_item()
+            .table_name(table)
+            .key("pk", AttributeValue::S(format!("VENDOR#{vendor_id}")))
+            .key("sk", AttributeValue::S("META".into()))
+            .update_expression("REMOVE max_receipt_age_hours")
+            .send()
+            .await
+            .map_err(|_| "could not clear max receipt age".to_string())?;
+        println!("max receipt age cleared for {vendor_id}");
+        return Ok(());
+    }
+    let hours = flag(args, "--hours").ok_or("--hours is required")?;
+    let hours: u32 = hours
+        .parse()
+        .map_err(|_| "max receipt age is invalid".to_string())?;
+    if hours == 0 || hours > 24 * 30 {
+        return Err("max receipt age is invalid".into());
+    }
+    dynamo
+        .update_item()
+        .table_name(table)
+        .key("pk", AttributeValue::S(format!("VENDOR#{vendor_id}")))
+        .key("sk", AttributeValue::S("META".into()))
+        .update_expression("SET max_receipt_age_hours = :h")
+        .expression_attribute_values(":h", AttributeValue::N(hours.to_string()))
+        .send()
+        .await
+        .map_err(|_| "could not set max receipt age".to_string())?;
+    println!("max receipt age set for {vendor_id}");
+    Ok(())
+}
+
 async fn put_key(
     dynamo: &aws_sdk_dynamodb::Client,
     table: &str,
@@ -478,35 +582,62 @@ async fn put_key(
     hmac: &str,
 ) -> Result<(), String> {
     let hash = sha256_hex(token);
-    dynamo
-        .put_item()
+    let key_item = [
+        ("pk", AttributeValue::S(format!("VENDOR#{vendor_id}"))),
+        ("sk", AttributeValue::S(format!("KEY#{key_id}"))),
+        ("key_id", AttributeValue::S(key_id.to_string())),
+        ("vendor_id", AttributeValue::S(vendor_id.to_string())),
+        ("token_sha256", AttributeValue::S(hash.clone())),
+        ("hmac_secret", AttributeValue::S(hmac.to_string())),
+        ("enabled", AttributeValue::Bool(true)),
+    ];
+    let index_item = [
+        ("pk", AttributeValue::S("AUTH".into())),
+        (
+            "sk",
+            AttributeValue::S(format!("VENDORKEY#{key_id}-{vendor_id}")),
+        ),
+        ("key_id", AttributeValue::S(key_id.to_string())),
+        ("vendor_id", AttributeValue::S(vendor_id.to_string())),
+        ("token_sha256", AttributeValue::S(hash)),
+        ("hmac_secret", AttributeValue::S(hmac.to_string())),
+        ("enabled", AttributeValue::Bool(true)),
+    ];
+    let mut key_put = aws_sdk_dynamodb::types::Put::builder()
         .table_name(table)
-        .item("pk", AttributeValue::S(format!("VENDOR#{vendor_id}")))
-        .item("sk", AttributeValue::S(format!("KEY#{key_id}")))
-        .item("key_id", AttributeValue::S(key_id.to_string()))
-        .item("vendor_id", AttributeValue::S(vendor_id.to_string()))
-        .item("token_sha256", AttributeValue::S(hash.clone()))
-        .item("hmac_secret", AttributeValue::S(hmac.to_string()))
-        .item("enabled", AttributeValue::Bool(true))
+        .condition_expression("attribute_not_exists(pk)");
+    for (k, v) in key_item {
+        key_put = key_put.item(k, v);
+    }
+    let mut index_put = aws_sdk_dynamodb::types::Put::builder()
+        .table_name(table)
+        .condition_expression("attribute_not_exists(pk)");
+    for (k, v) in index_item {
+        index_put = index_put.item(k, v);
+    }
+    dynamo
+        .transact_write_items()
+        .transact_items(
+            aws_sdk_dynamodb::types::TransactWriteItem::builder()
+                .put(
+                    key_put
+                        .build()
+                        .map_err(|_| "could not store key".to_string())?,
+                )
+                .build(),
+        )
+        .transact_items(
+            aws_sdk_dynamodb::types::TransactWriteItem::builder()
+                .put(
+                    index_put
+                        .build()
+                        .map_err(|_| "could not store key".to_string())?,
+                )
+                .build(),
+        )
         .send()
         .await
         .map_err(|_| "could not store key".to_string())?;
-    dynamo
-        .put_item()
-        .table_name(table)
-        .item("pk", AttributeValue::S("AUTH".into()))
-        .item(
-            "sk",
-            AttributeValue::S(format!("VENDORKEY#{key_id}-{vendor_id}")),
-        )
-        .item("key_id", AttributeValue::S(key_id.to_string()))
-        .item("vendor_id", AttributeValue::S(vendor_id.to_string()))
-        .item("token_sha256", AttributeValue::S(hash))
-        .item("hmac_secret", AttributeValue::S(hmac.to_string()))
-        .item("enabled", AttributeValue::Bool(true))
-        .send()
-        .await
-        .map_err(|_| "could not store key index".to_string())?;
     Ok(())
 }
 

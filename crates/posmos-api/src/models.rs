@@ -543,6 +543,7 @@ pub enum DeliveryState {
     Pending,
     Delivered,
     Failed,
+    Skipped,
 }
 
 impl DeliveryState {
@@ -551,6 +552,7 @@ impl DeliveryState {
             Self::Pending => "pending",
             Self::Delivered => "delivered",
             Self::Failed => "failed",
+            Self::Skipped => "skipped",
         }
     }
 
@@ -558,6 +560,7 @@ impl DeliveryState {
         match raw {
             "delivered" => Self::Delivered,
             "failed" => Self::Failed,
+            "skipped" => Self::Skipped,
             _ => Self::Pending,
         }
     }
@@ -636,6 +639,14 @@ pub struct StoredHostResolution {
     pub expires_at: i64,
 }
 
+/// Slip date and time as RFC 3339 with the South African offset.
+pub fn paid_at_from_receipt(date_time: &str) -> String {
+    match chrono::NaiveDateTime::parse_from_str(date_time, "%Y-%m-%dT%H:%M:%S") {
+        Ok(dt) => format!("{}+02:00", dt.format("%Y-%m-%dT%H:%M:%S")),
+        Err(_) => date_time.to_string(),
+    }
+}
+
 pub fn amount_from_cents(cents: i64) -> String {
     let sign = if cents < 0 { "-" } else { "" };
     let abs = cents.unsigned_abs();
@@ -651,6 +662,9 @@ pub fn summarise_delivery(states: &[DeliveryState]) -> &'static str {
     }
     if states.contains(&DeliveryState::Failed) {
         return "failed";
+    }
+    if states.iter().all(|s| *s == DeliveryState::Skipped) {
+        return "pending";
     }
     "delivered"
 }

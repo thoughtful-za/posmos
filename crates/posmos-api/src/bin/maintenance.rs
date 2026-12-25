@@ -124,9 +124,23 @@ async fn settlement_stores() -> Result<
 
 async fn ingest_settlement(rows: Vec<SettlementRow>) -> Result<usize, String> {
     let (config, scans, settlements, deliveries, queue) = settlement_stores().await?;
-    ingest_rows(&scans, &settlements, &config, &deliveries, &queue, rows)
-        .await
-        .map_err(|_| "ingest".to_string())
+    let atomic = posmos_api::aws::AwsAtomicStore::new(
+        aws_sdk_dynamodb::Client::new(&aws_config::load_from_env().await),
+        required_env("SCANS_TABLE")?,
+        required_env("SETTLEMENT_TABLE")?,
+        required_env("DELIVERIES_TABLE")?,
+    );
+    ingest_rows(
+        &scans,
+        &settlements,
+        &config,
+        &deliveries,
+        &queue,
+        &atomic,
+        rows,
+    )
+    .await
+    .map_err(|_| "ingest".to_string())
 }
 
 async fn mark_day_complete(
@@ -141,6 +155,12 @@ async fn mark_day_complete(
         &config,
         &deliveries,
         &queue,
+        &posmos_api::aws::AwsAtomicStore::new(
+            aws_sdk_dynamodb::Client::new(&aws_config::load_from_env().await),
+            required_env("SCANS_TABLE")?,
+            required_env("SETTLEMENT_TABLE")?,
+            required_env("DELIVERIES_TABLE")?,
+        ),
         day,
         expected_count,
         expected_total_cents,

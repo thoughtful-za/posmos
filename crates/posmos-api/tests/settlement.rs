@@ -56,7 +56,7 @@ fn credit_row() -> SettlementRow {
 }
 
 async fn ingest(backend: &MemoryBackend, rows: Vec<SettlementRow>) {
-    ingest_rows(backend, backend, backend, backend, backend, rows)
+    ingest_rows(backend, backend, backend, backend, backend, backend, rows)
         .await
         .unwrap();
 }
@@ -86,6 +86,7 @@ async fn scan_after_settlement_confirms() {
         &backend,
         &backend,
         &backend,
+        &backend,
         &backend.stored_scan("dedup-demo-1").unwrap(),
     )
     .await
@@ -106,6 +107,7 @@ async fn amount_mismatch_and_debit_do_not_confirm() {
         CheckStatus::Loaded
     );
     posmos_api::settlement::complete_day(
+        &backend,
         &backend,
         &backend,
         &backend,
@@ -154,6 +156,7 @@ async fn changed_failure_reason_sends_once() {
     bad.amount_cents = 100;
     ingest(&backend, vec![bad.clone()]).await;
     posmos_api::settlement::complete_day(
+        &backend,
         &backend,
         &backend,
         &backend,
@@ -224,6 +227,7 @@ async fn simultaneous_scan_and_settlement_end_confirmed() {
             left.as_ref(),
             left.as_ref(),
             left.as_ref(),
+            left.as_ref(),
             &left.stored_scan("dedup-demo-1").unwrap(),
         )
         .await
@@ -237,6 +241,7 @@ async fn simultaneous_scan_and_settlement_end_confirmed() {
     // Reconcile once more in case both sides raced before the other write landed.
     if let Some(scan) = backend.stored_scan("dedup-demo-1") {
         posmos_api::settlement::reconcile_scan(
+            backend.as_ref(),
             backend.as_ref(),
             backend.as_ref(),
             backend.as_ref(),
@@ -258,6 +263,7 @@ async fn unscanned_row_stays_silent_and_does_not_block_complete() {
     let backend = MemoryBackend::demo();
     ingest(&backend, vec![credit_row()]).await;
     posmos_api::settlement::complete_day(
+        &backend,
         &backend,
         &backend,
         &backend,
@@ -288,6 +294,7 @@ async fn later_scan_confirms_against_unused_row() {
         &backend,
         &backend,
         &backend,
+        &backend,
         "2026-11-05",
         1,
         18750,
@@ -296,6 +303,7 @@ async fn later_scan_confirms_against_unused_row() {
     .unwrap();
     backend.insert_legacy_scan(loaded_scan(true));
     posmos_api::settlement::reconcile_scan(
+        &backend,
         &backend,
         &backend,
         &backend,
@@ -322,6 +330,7 @@ async fn incomplete_day_does_not_fail_payments() {
     other.rrn = "999999999999".into();
     backend.insert_legacy_scan(other);
     posmos_api::settlement::reconcile_scan(
+        &backend,
         &backend,
         &backend,
         &backend,
@@ -360,6 +369,7 @@ async fn three_payments_for_one_slip_point_at_the_original() {
         &backend,
         &backend,
         &backend,
+        &backend,
         "2026-11-05",
         1,
         18750,
@@ -393,6 +403,7 @@ async fn misread_date_can_match_a_nearby_day() {
         &backend,
         &backend,
         &backend,
+        &backend,
         &backend.stored_scan("dedup-demo-1").unwrap(),
     )
     .await
@@ -413,6 +424,7 @@ async fn scan_after_complete_day_is_decided_immediately() {
         &backend,
         &backend,
         &backend,
+        &backend,
         "2026-11-05",
         1,
         18750,
@@ -426,6 +438,7 @@ async fn scan_after_complete_day_is_decided_immediately() {
     late.rrn = "999999999999".into();
     backend.insert_legacy_scan(late);
     posmos_api::settlement::reconcile_scan(
+        &backend,
         &backend,
         &backend,
         &backend,
@@ -459,6 +472,7 @@ async fn two_equal_sales_keep_their_own_rows() {
     row_b.transaction_time = "2026-11-05T14:10:00+02:00".into();
     ingest(&backend, vec![row_b, credit_row()]).await;
     posmos_api::settlement::complete_day(
+        &backend,
         &backend,
         &backend,
         &backend,
@@ -504,6 +518,7 @@ async fn later_exact_scan_of_owned_row_is_duplicate() {
         &backend,
         &backend,
         &backend,
+        &backend,
         "2026-11-05",
         1,
         18750,
@@ -533,6 +548,7 @@ async fn concurrent_reconcile_confirms_once() {
             left.as_ref(),
             left.as_ref(),
             left.as_ref(),
+            left.as_ref(),
             "2026-11-05",
             1,
             18750,
@@ -542,6 +558,7 @@ async fn concurrent_reconcile_confirms_once() {
     });
     let b = tokio::spawn(async move {
         posmos_api::settlement::complete_day(
+            right.as_ref(),
             right.as_ref(),
             right.as_ref(),
             right.as_ref(),
@@ -577,6 +594,7 @@ async fn inconsistent_complete_mark_does_not_fail_payments() {
         &backend,
         &backend,
         &backend,
+        &backend,
         "2026-11-05",
         9,
         1,
@@ -590,6 +608,7 @@ async fn inconsistent_complete_mark_does_not_fail_payments() {
     unmatched.rrn = "000000000000".into();
     backend.insert_legacy_scan(unmatched);
     posmos_api::settlement::reconcile_scan(
+        &backend,
         &backend,
         &backend,
         &backend,
@@ -650,6 +669,8 @@ async fn review_can_be_settled_as_failed() {
         .unwrap();
     assert_eq!(listed.len(), 1);
     posmos_api::settlement::settle_review(
+        &backend,
+        &backend,
         &backend,
         &backend,
         &backend,

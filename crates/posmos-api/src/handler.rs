@@ -19,14 +19,14 @@ use crate::models::{
 use crate::sanitize::{looks_like_terminal_id, reject_if_pan_present};
 use crate::settlement::reconcile_scan;
 use crate::store::{
-    CallbackQueue, ConfigStore, DeliveryStore, FaultStore, LimitStore, MediaStore, ScanInsert,
-    ScanStore, SettlementStore, StoreError,
+    AtomicStore, CallbackQueue, ConfigStore, DeliveryStore, FaultStore, LimitStore, MediaStore,
+    ScanInsert, ScanStore, SettlementStore, StoreError,
 };
 
 const UNKNOWN_TERMINAL_CURRENCY: &str = "ZAR";
 const SAST_OFFSET_SECS: i32 = 2 * 3600;
 
-pub struct ApiState<C, S, F, M, Q, D, L, T> {
+pub struct ApiState<C, S, F, M, Q, D, L, T, A> {
     pub config: Arc<C>,
     pub scans: Arc<S>,
     pub faults: Arc<F>,
@@ -35,6 +35,7 @@ pub struct ApiState<C, S, F, M, Q, D, L, T> {
     pub deliveries: Arc<D>,
     pub limits: Arc<L>,
     pub settlements: Arc<T>,
+    pub atomic: Arc<A>,
 }
 
 pub struct ApiRequest {
@@ -53,7 +54,7 @@ pub struct ApiResponse {
     pub headers: Vec<(String, String)>,
 }
 
-impl<C, S, F, M, Q, D, L, T> ApiState<C, S, F, M, Q, D, L, T>
+impl<C, S, F, M, Q, D, L, T, A> ApiState<C, S, F, M, Q, D, L, T, A>
 where
     C: ConfigStore,
     S: ScanStore,
@@ -63,6 +64,7 @@ where
     D: DeliveryStore,
     L: LimitStore,
     T: SettlementStore,
+    A: AtomicStore,
 {
     pub async fn handle(&self, req: ApiRequest) -> ApiResponse {
         if req.body.len() > MAX_BODY_BYTES {
@@ -261,7 +263,7 @@ where
                     "date_time": receipt.date_time,
                 }))
                 .ok();
-                let _ = self.scans.save_scan(&kept).await;
+                let _ = self.scans.save_scan(&kept, kept.event_seq).await;
             }
             return self
                 .handle_existing_scan(kept, too_old, &access, &flags, &scan, client)
@@ -325,7 +327,16 @@ where
             later_reading_json: None,
         };
 
-        match self.scans.put_if_absent(record).await {
+        let pending = if too_old {
+            Vec::new()
+        } else {
+            self.pending_deliveries(&record, &access, crate::models::PaymentStatus::Loaded)
+        };
+        match self
+            .atomic
+            .create_scan_with_deliveries(record, &pending)
+            .await
+        {
             Ok(ScanInsert::Duplicate(existing)) => {
                 self.handle_existing_scan(existing, too_old, &access, &flags, &scan, client)
                     .await
@@ -334,14 +345,14 @@ where
                 if too_old {
                     return rejected(Some("receipt_too_old"));
                 }
-                self.ensure_deliveries(&created, &access, crate::models::PaymentStatus::Loaded)
-                    .await;
+                self.enqueue_pending(&created.internal_id).await;
                 let _ = reconcile_scan(
                     self.scans.as_ref(),
                     self.settlements.as_ref(),
                     self.config.as_ref(),
                     self.deliveries.as_ref(),
                     self.queue.as_ref(),
+                    self.atomic.as_ref(),
                     &created,
                 )
                 .await;
@@ -383,14 +394,20 @@ where
             promoted.callbacks_eligible = !access.methods.is_empty();
             match self.scans.promote_rejected(promoted).await {
                 Ok(saved) => {
-                    self.ensure_deliveries(&saved, access, crate::models::PaymentStatus::Loaded)
-                        .await;
+                    let pending = self.pending_deliveries(
+                        &saved,
+                        access,
+                        crate::models::PaymentStatus::Loaded,
+                    );
+                    let _ = self.deliveries.put_pending(&pending).await;
+                    self.enqueue_pending(&saved.internal_id).await;
                     let _ = reconcile_scan(
                         self.scans.as_ref(),
                         self.settlements.as_ref(),
                         self.config.as_ref(),
                         self.deliveries.as_ref(),
                         self.queue.as_ref(),
+                        self.atomic.as_ref(),
                         &saved,
                     )
                     .await;
@@ -421,6 +438,7 @@ where
                 self.config.as_ref(),
                 self.deliveries.as_ref(),
                 self.queue.as_ref(),
+                self.atomic.as_ref(),
                 &existing,
             )
             .await;
@@ -640,17 +658,17 @@ where
         (vendor, methods)
     }
 
-    async fn ensure_deliveries(
+    fn pending_deliveries(
         &self,
         scan: &crate::models::ScanRecord,
         access: &TerminalAccess,
         status: crate::models::PaymentStatus,
-    ) {
+    ) -> Vec<DeliveryRecord> {
         if access.methods.is_empty() {
-            return;
+            return Vec::new();
         }
         let now = Utc::now().timestamp();
-        let records: Vec<DeliveryRecord> = access
+        access
             .methods
             .iter()
             .filter(|method| method.wants(status))
@@ -673,16 +691,17 @@ where
                 lease_until: 0,
                 queued: false,
             })
-            .collect();
-        if records.is_empty() {
+            .collect()
+    }
+
+    async fn enqueue_pending(&self, internal_id: &str) {
+        let Ok(records) = self.deliveries.list_for_scan(internal_id).await else {
             return;
-        }
-        if self.deliveries.put_pending(&records).await.is_err() {
-            tracing::error!(internal_id = %scan.internal_id, "delivery records were not stored");
-            return;
-        }
+        };
         for record in records {
-            self.enqueue_delivery(&record).await;
+            if record.state == DeliveryState::Pending && !record.queued {
+                self.enqueue_delivery(&record).await;
+            }
         }
     }
 
@@ -898,6 +917,20 @@ where
         };
 
         match self.scans.get_by_internal_id(&internal_id).await {
+            Ok(scan) if scan.check_status == CheckStatus::Rejected => {
+                if !allowlisted {
+                    if let Some(ip) = client_ip {
+                        if self
+                            .record_check_miss(&auth.check_ip_hmac_secret, ip, req.now_unix, &flags)
+                            .await
+                            .is_err()
+                        {
+                            return check_unavailable();
+                        }
+                    }
+                }
+                check_not_found()
+            }
             Ok(scan) => {
                 let delivery = match self.deliveries.list_for_scan(&scan.internal_id).await {
                     Ok(records) => {
@@ -912,7 +945,7 @@ where
                     amount: amount_from_cents(scan.amount_cents),
                     currency: scan.currency,
                     terminal_id: scan.terminal_id,
-                    paid_at: receipt_time_sast(&scan.date_time),
+                    paid_at: crate::models::paid_at_from_receipt(&scan.date_time),
                     scanned_at: rfc3339_to_sast(&scan.scanned_at),
                     confirmed_at: scan.confirmed_at.as_deref().map(rfc3339_to_sast),
                     failure_reason: if scan.check_status == CheckStatus::Failed {
@@ -1055,7 +1088,9 @@ pub fn receipt_too_old(date_time: &str, max_age_hours: u32) -> bool {
     let parsed = NaiveDateTime::parse_from_str(date_time, "%Y-%m-%dT%H:%M:%S");
     match parsed {
         Ok(dt) => {
-            let age = Utc::now().naive_utc() - dt;
+            let offset = FixedOffset::east_opt(SAST_OFFSET_SECS).expect("SAST offset");
+            let now = Utc::now().with_timezone(&offset).naive_local();
+            let age = now - dt;
             age.num_hours() > i64::from(max_age_hours) || age.num_hours() < -2
         }
         Err(_) => true,
@@ -1069,13 +1104,6 @@ pub fn normalize_issued_uuid(raw: &str) -> Option<String> {
         return None;
     }
     Some(issued)
-}
-
-fn receipt_time_sast(date_time: &str) -> String {
-    match NaiveDateTime::parse_from_str(date_time, "%Y-%m-%dT%H:%M:%S") {
-        Ok(dt) => format!("{}+02:00", dt.format("%Y-%m-%dT%H:%M:%S")),
-        Err(_) => date_time.to_string(),
-    }
 }
 
 pub fn rfc3339_to_sast(raw: &str) -> String {

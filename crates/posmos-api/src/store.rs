@@ -52,7 +52,25 @@ pub trait ScanStore: Send + Sync {
     async fn list_by_day(&self, day: &str) -> Result<Vec<ScanRecord>, StoreError>;
     async fn list_by_uti(&self, uti: &str) -> Result<Vec<ScanRecord>, StoreError>;
     async fn list_reviews(&self) -> Result<Vec<ScanRecord>, StoreError>;
-    async fn save_scan(&self, record: &ScanRecord) -> Result<(), StoreError>;
+    /// Update settlement fields only. `expected_seq` is the stored sequence
+    /// before this write. Confirmed payments never move backwards.
+    async fn save_scan(&self, record: &ScanRecord, expected_seq: u64) -> Result<(), StoreError>;
+}
+
+#[async_trait]
+pub trait AtomicStore: Send + Sync {
+    async fn create_scan_with_deliveries(
+        &self,
+        record: ScanRecord,
+        deliveries: &[DeliveryRecord],
+    ) -> Result<ScanInsert, StoreError>;
+    async fn commit_payment(
+        &self,
+        expected_seq: u64,
+        next: &ScanRecord,
+        claim_row_id: Option<&str>,
+        deliveries: &[DeliveryRecord],
+    ) -> Result<(), StoreError>;
 }
 
 #[async_trait]
@@ -108,6 +126,14 @@ pub trait DeliveryStore: Send + Sync {
     ) -> Result<(), StoreError>;
     async fn save(&self, record: &DeliveryRecord) -> Result<(), StoreError>;
     async fn list_due(&self, now_unix: i64) -> Result<Vec<DeliveryRecord>, StoreError>;
+    async fn claim_lease(
+        &self,
+        internal_id: &str,
+        method_id: &str,
+        status: &str,
+        now_unix: i64,
+        lease_until: i64,
+    ) -> Result<bool, StoreError>;
 }
 
 #[async_trait]

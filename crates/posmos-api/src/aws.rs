@@ -17,8 +17,8 @@ use crate::models::{
     DEFAULT_DNS_TTL_FLOOR_SECS, PRESIGN_TTL_SECS,
 };
 use crate::store::{
-    CallbackQueue, ConfigStore, DeliveryStore, FaultStore, LimitStore, MediaStore, ScanInsert,
-    ScanStore, SettlementInsert, SettlementStore, StoreError,
+    AtomicStore, CallbackQueue, ConfigStore, DeliveryStore, FaultStore, LimitStore, MediaStore,
+    ScanInsert, ScanStore, SettlementInsert, SettlementStore, StoreError,
 };
 
 pub struct AwsConfigStore {
@@ -349,25 +349,21 @@ impl ScanStore for AwsScanStore {
     }
 
     async fn get_by_internal_id(&self, internal_id: &str) -> Result<ScanRecord, StoreError> {
-        let out = self
-            .client
-            .query()
-            .table_name(&self.table)
-            .index_name("internal_id-index")
-            .key_condition_expression("internal_id = :id")
-            .expression_attribute_values(":id", AttributeValue::S(internal_id.to_string()))
-            .limit(1)
-            .send()
-            .await
-            .map_err(|_| StoreError::Backend)?;
-        let item = out
-            .items
-            .unwrap_or_default()
-            .into_iter()
-            .next()
-            .ok_or(StoreError::NotFound)?;
-        let dedup = str_attr(&item, "dedup_key").ok_or(StoreError::Backend)?;
-        self.get_by_dedup(&dedup).await
+        let items = query_index_all(
+            &self.client,
+            &self.table,
+            "internal_id-index",
+            "internal_id = :id",
+            vec![(":id", AttributeValue::S(internal_id.to_string()))],
+        )
+        .await?;
+        let item = items.into_iter().next().ok_or(StoreError::NotFound)?;
+        if item.contains_key("terminal_id") {
+            scan_from_item(&item)
+        } else {
+            let dedup = str_attr(&item, "dedup_key").ok_or(StoreError::Backend)?;
+            self.get_by_dedup(&dedup).await
+        }
     }
 
     async fn promote_rejected(&self, record: ScanRecord) -> Result<ScanRecord, StoreError> {
@@ -376,7 +372,7 @@ impl ScanStore for AwsScanStore {
             .table_name(&self.table)
             .key("dedup_key", AttributeValue::S(record.dedup_key.clone()))
             .update_expression(
-                "SET check_status = :loaded, outcome = :done, callbacks_eligible = :elig, vendor_id = :vendor",
+                "SET check_status = :loaded, outcome = :done, callbacks_eligible = :elig, vendor_id = :vendor, currency = :currency",
             )
             .condition_expression("check_status = :rejected")
             .expression_attribute_values(":loaded", AttributeValue::S("loaded".into()))
@@ -386,6 +382,7 @@ impl ScanStore for AwsScanStore {
                 ":vendor",
                 AttributeValue::S(record.vendor_id.clone().unwrap_or_default()),
             )
+            .expression_attribute_values(":currency", AttributeValue::S(record.currency.clone()))
             .expression_attribute_values(":rejected", AttributeValue::S("rejected".into()))
             .send()
             .await
@@ -398,156 +395,136 @@ impl ScanStore for AwsScanStore {
         terminal_id: &str,
         rrn: &str,
     ) -> Result<Vec<ScanRecord>, StoreError> {
-        let out = self
-            .client
-            .query()
-            .table_name(&self.table)
-            .index_name("terminal_rrn-index")
-            .key_condition_expression("terminal_id = :t AND rrn = :r")
-            .expression_attribute_values(":t", AttributeValue::S(terminal_id.to_string()))
-            .expression_attribute_values(":r", AttributeValue::S(rrn.to_string()))
-            .send()
-            .await
-            .map_err(|_| StoreError::Backend)?;
-        let mut scans = Vec::new();
-        for item in out.items.unwrap_or_default() {
-            if let Some(dedup) = str_attr(&item, "dedup_key") {
-                scans.push(self.get_by_dedup(&dedup).await?);
-            }
-        }
-        Ok(scans)
+        let items = query_index_all(
+            &self.client,
+            &self.table,
+            "terminal_rrn-index",
+            "terminal_id = :t AND rrn = :r",
+            vec![
+                (":t", AttributeValue::S(terminal_id.to_string())),
+                (":r", AttributeValue::S(rrn.to_string())),
+            ],
+        )
+        .await?;
+        scans_from_index_items(self, items).await
     }
 
     async fn list_by_day(&self, day: &str) -> Result<Vec<ScanRecord>, StoreError> {
-        let out = self
-            .client
-            .query()
-            .table_name(&self.table)
-            .index_name("receipt_day-index")
-            .key_condition_expression("receipt_day = :d")
-            .expression_attribute_values(":d", AttributeValue::S(day.to_string()))
-            .send()
-            .await
-            .map_err(|_| StoreError::Backend)?;
-        let mut scans = Vec::new();
-        for item in out.items.unwrap_or_default() {
-            if let Some(dedup) = str_attr(&item, "dedup_key") {
-                scans.push(self.get_by_dedup(&dedup).await?);
-            }
-        }
-        Ok(scans)
+        let items = query_index_all(
+            &self.client,
+            &self.table,
+            "receipt_day-index",
+            "receipt_day = :d",
+            vec![(":d", AttributeValue::S(day.to_string()))],
+        )
+        .await?;
+        scans_from_index_items(self, items).await
     }
 
     async fn list_reviews(&self) -> Result<Vec<ScanRecord>, StoreError> {
-        let out = self
-            .client
-            .scan()
-            .table_name(&self.table)
-            .filter_expression("review = :r")
-            .expression_attribute_values(":r", AttributeValue::Bool(true))
-            .send()
-            .await
-            .map_err(|_| StoreError::Backend)?;
-        let mut scans = Vec::new();
-        for item in out.items.unwrap_or_default() {
-            if let Some(dedup) = str_attr(&item, "dedup_key") {
-                scans.push(self.get_by_dedup(&dedup).await?);
+        let mut items = Vec::new();
+        let mut start = None;
+        loop {
+            let out = self
+                .client
+                .scan()
+                .table_name(&self.table)
+                .filter_expression("review = :r")
+                .expression_attribute_values(":r", AttributeValue::Bool(true))
+                .set_exclusive_start_key(start)
+                .send()
+                .await
+                .map_err(|_| StoreError::Backend)?;
+            items.extend(out.items.unwrap_or_default());
+            start = out.last_evaluated_key;
+            if start.is_none() {
+                break;
             }
         }
-        Ok(scans)
+        scans_from_index_items(self, items).await
     }
 
     async fn list_by_uti(&self, uti: &str) -> Result<Vec<ScanRecord>, StoreError> {
-        let out = self
-            .client
-            .query()
-            .table_name(&self.table)
-            .index_name("uti-index")
-            .key_condition_expression("uti = :u")
-            .expression_attribute_values(":u", AttributeValue::S(uti.to_string()))
-            .send()
-            .await
-            .map_err(|_| StoreError::Backend)?;
-        let mut scans = Vec::new();
-        for item in out.items.unwrap_or_default() {
-            if let Some(dedup) = str_attr(&item, "dedup_key") {
-                scans.push(self.get_by_dedup(&dedup).await?);
-            }
-        }
-        Ok(scans)
+        let items = query_index_all(
+            &self.client,
+            &self.table,
+            "uti-index",
+            "uti = :u",
+            vec![(":u", AttributeValue::S(uti.to_string()))],
+        )
+        .await?;
+        scans_from_index_items(self, items).await
     }
 
-    async fn save_scan(&self, record: &ScanRecord) -> Result<(), StoreError> {
+    async fn save_scan(&self, record: &ScanRecord, expected_seq: u64) -> Result<(), StoreError> {
+        let mut update = String::from(
+            "SET check_status = :status, event_seq = :seq, review = :review, tolerant_match = :tol, callbacks_eligible = :elig",
+        );
         let mut req = self
             .client
-            .put_item()
+            .update_item()
             .table_name(&self.table)
-            .item("dedup_key", AttributeValue::S(record.dedup_key.clone()))
-            .item("internal_id", AttributeValue::S(record.internal_id.clone()))
-            .item("terminal_id", AttributeValue::S(record.terminal_id.clone()))
-            .item(
-                "amount_cents",
-                AttributeValue::N(record.amount_cents.to_string()),
-            )
-            .item("currency", AttributeValue::S(record.currency.clone()))
-            .item("scanned_at", AttributeValue::S(record.scanned_at.clone()))
-            .item("outcome", AttributeValue::S("Done".into()))
-            .item("date_time", AttributeValue::S(record.date_time.clone()))
-            .item("uti", AttributeValue::S(record.uti.clone()))
-            .item("rrn", AttributeValue::S(record.rrn.clone()))
-            .item("auth_code", AttributeValue::S(record.auth_code.clone()))
-            .item(
-                "response_code",
-                AttributeValue::S(record.response_code.clone()),
-            )
-            .item("profile_id", AttributeValue::S(record.profile_id.clone()))
-            .item(
-                "terminal_known",
-                AttributeValue::Bool(record.terminal_known),
-            )
-            .item(
-                "check_status",
+            .key("dedup_key", AttributeValue::S(record.dedup_key.clone()))
+            .expression_attribute_values(
+                ":status",
                 AttributeValue::S(record.check_status.as_str().into()),
             )
-            .item(
-                "callbacks_eligible",
-                AttributeValue::Bool(record.callbacks_eligible),
-            )
-            .item("event_seq", AttributeValue::N(record.event_seq.to_string()))
-            .item("receipt_day", AttributeValue::S(record.receipt_day.clone()))
-            .item("review", AttributeValue::Bool(record.review))
-            .item(
-                "tolerant_match",
-                AttributeValue::Bool(record.tolerant_match),
-            )
-            .item("scanned_rrn", AttributeValue::S(record.scanned_rrn.clone()))
-            .item(
-                "scanned_auth_code",
-                AttributeValue::S(record.scanned_auth_code.clone()),
-            );
+            .expression_attribute_values(":seq", AttributeValue::N(record.event_seq.to_string()))
+            .expression_attribute_values(":review", AttributeValue::Bool(record.review))
+            .expression_attribute_values(":tol", AttributeValue::Bool(record.tolerant_match))
+            .expression_attribute_values(":elig", AttributeValue::Bool(record.callbacks_eligible))
+            .expression_attribute_values(":expected", AttributeValue::N(expected_seq.to_string()))
+            .expression_attribute_values(":confirmed", AttributeValue::S("confirmed".into()))
+            .expression_attribute_values(":one", AttributeValue::N("1".into()));
         if let Some(at) = &record.confirmed_at {
-            req = req.item("confirmed_at", AttributeValue::S(at.clone()));
+            update.push_str(", confirmed_at = :at");
+            req = req.expression_attribute_values(":at", AttributeValue::S(at.clone()));
         }
         if let Some(reason) = &record.failure_reason {
-            req = req.item("failure_reason", AttributeValue::S(reason.clone()));
+            update.push_str(", failure_reason = :reason");
+            req = req.expression_attribute_values(":reason", AttributeValue::S(reason.clone()));
         }
         if let Some(amount) = record.settled_amount_cents {
-            req = req.item(
-                "settled_amount_cents",
-                AttributeValue::N(amount.to_string()),
-            );
-        }
-        if let Some(vendor) = &record.vendor_id {
-            req = req.item("vendor_id", AttributeValue::S(vendor.clone()));
+            update.push_str(", settled_amount_cents = :settled");
+            req =
+                req.expression_attribute_values(":settled", AttributeValue::N(amount.to_string()));
         }
         if let Some(row) = &record.matched_row_id {
-            req = req.item("matched_row_id", AttributeValue::S(row.clone()));
+            update.push_str(", matched_row_id = :row");
+            req = req.expression_attribute_values(":row", AttributeValue::S(row.clone()));
         }
         if let Some(rrn) = &record.settlement_rrn {
-            req = req.item("settlement_rrn", AttributeValue::S(rrn.clone()));
+            update.push_str(", settlement_rrn = :srrn");
+            req = req.expression_attribute_values(":srrn", AttributeValue::S(rrn.clone()));
         }
-        req.send().await.map_err(|_| StoreError::Backend)?;
-        Ok(())
+        if let Some(dup) = &record.duplicate_of {
+            update.push_str(", duplicate_of = :dup");
+            req = req.expression_attribute_values(":dup", AttributeValue::S(dup.clone()));
+        }
+        if let Some(later) = &record.later_reading_json {
+            update.push_str(", later_reading_json = :later");
+            req = req.expression_attribute_values(":later", AttributeValue::S(later.clone()));
+        }
+        let result = req
+            .update_expression(update)
+            .condition_expression(
+                "(attribute_not_exists(event_seq) AND :expected = :one OR event_seq = :expected) AND (attribute_not_exists(check_status) OR check_status <> :confirmed OR :status = :confirmed)",
+            )
+            .send()
+            .await;
+        match result {
+            Ok(_) => Ok(()),
+            Err(err) => {
+                if err
+                    .into_service_error()
+                    .is_conditional_check_failed_exception()
+                {
+                    Err(StoreError::Conflict)
+                } else {
+                    Err(StoreError::Backend)
+                }
+            }
+        }
     }
 
     async fn confirm_loaded(
@@ -582,6 +559,21 @@ impl ScanStore for AwsScanStore {
             }
         }
     }
+}
+
+async fn scans_from_index_items(
+    store: &AwsScanStore,
+    items: Vec<HashMap<String, AttributeValue>>,
+) -> Result<Vec<ScanRecord>, StoreError> {
+    let mut scans = Vec::new();
+    for item in items {
+        if item.contains_key("terminal_id") && item.contains_key("internal_id") {
+            scans.push(scan_from_item(&item)?);
+        } else if let Some(dedup) = str_attr(&item, "dedup_key") {
+            scans.push(store.get_by_dedup(&dedup).await?);
+        }
+    }
+    Ok(scans)
 }
 
 fn scan_from_item(item: &HashMap<String, AttributeValue>) -> Result<ScanRecord, StoreError> {
@@ -715,22 +707,18 @@ impl SettlementStore for AwsSettlementStore {
         terminal_id: &str,
         rrn: &str,
     ) -> Result<Vec<SettlementRecord>, StoreError> {
-        let out = self
-            .client
-            .query()
-            .table_name(&self.table)
-            .index_name("terminal_rrn-index")
-            .key_condition_expression("terminal_id = :t AND rrn = :r")
-            .expression_attribute_values(":t", AttributeValue::S(terminal_id.to_string()))
-            .expression_attribute_values(":r", AttributeValue::S(rrn.to_string()))
-            .send()
-            .await
-            .map_err(|_| StoreError::Backend)?;
-        out.items
-            .unwrap_or_default()
-            .iter()
-            .map(settlement_from_item)
-            .collect()
+        let items = query_index_all(
+            &self.client,
+            &self.table,
+            "terminal_rrn-index",
+            "terminal_id = :t AND rrn = :r",
+            vec![
+                (":t", AttributeValue::S(terminal_id.to_string())),
+                (":r", AttributeValue::S(rrn.to_string())),
+            ],
+        )
+        .await?;
+        items.iter().map(settlement_from_item).collect()
     }
 
     async fn mark_matched(&self, source_row_id: &str, internal_id: &str) -> Result<(), StoreError> {
@@ -781,19 +769,21 @@ impl SettlementStore for AwsSettlementStore {
     }
 
     async fn list_by_day(&self, day: &str) -> Result<Vec<SettlementRecord>, StoreError> {
-        let out = self
-            .client
-            .query()
-            .table_name(&self.table)
-            .index_name("settlement_day-index")
-            .key_condition_expression("settlement_date = :d")
-            .expression_attribute_values(":d", AttributeValue::S(day.to_string()))
-            .send()
-            .await
-            .map_err(|_| StoreError::Backend)?;
-        out.items
-            .unwrap_or_default()
+        let items = query_index_all(
+            &self.client,
+            &self.table,
+            "settlement_day-index",
+            "settlement_date = :d",
+            vec![(":d", AttributeValue::S(day.to_string()))],
+        )
+        .await?;
+        items
             .iter()
+            .filter(|item| {
+                str_attr(item, "source_row_id")
+                    .map(|id| !id.starts_with("DAY#"))
+                    .unwrap_or(true)
+            })
             .map(settlement_from_item)
             .collect()
     }
@@ -865,6 +855,8 @@ impl SettlementStore for AwsSettlementStore {
                 AttributeValue::N(day.expected_total_cents.to_string()),
             )
             .item("overdue_logged", AttributeValue::Bool(day.overdue_logged))
+            .item("day_bucket", AttributeValue::S("DAY".into()))
+            .item("day", AttributeValue::S(day.day.clone()))
             .send()
             .await
             .map_err(|_| StoreError::Backend)?;
@@ -872,26 +864,39 @@ impl SettlementStore for AwsSettlementStore {
     }
 
     async fn list_days(&self) -> Result<Vec<crate::models::SettlementDay>, StoreError> {
-        let out = self
-            .client
-            .scan()
-            .table_name(&self.table)
-            .filter_expression("begins_with(source_row_id, :p)")
-            .expression_attribute_values(":p", AttributeValue::S("DAY#".into()))
-            .send()
-            .await
-            .map_err(|_| StoreError::Backend)?;
         let mut days = Vec::new();
-        for item in out.items.unwrap_or_default() {
-            let id = str_attr(&item, "source_row_id").unwrap_or_default();
-            let day = id.trim_start_matches("DAY#").to_string();
-            days.push(crate::models::SettlementDay {
-                day,
-                complete: bool_attr(&item, "complete").unwrap_or(false),
-                expected_count: num_attr(&item, "expected_count").unwrap_or(0) as u32,
-                expected_total_cents: num_attr(&item, "expected_total_cents").unwrap_or(0),
-                overdue_logged: bool_attr(&item, "overdue_logged").unwrap_or(false),
-            });
+        let mut start = None;
+        loop {
+            let out = self
+                .client
+                .query()
+                .table_name(&self.table)
+                .index_name("day-record-index")
+                .key_condition_expression("day_bucket = :b")
+                .expression_attribute_values(":b", AttributeValue::S("DAY".into()))
+                .set_exclusive_start_key(start)
+                .send()
+                .await
+                .map_err(|_| StoreError::Backend)?;
+            for item in out.items.unwrap_or_default() {
+                let day = str_attr(&item, "day").unwrap_or_else(|| {
+                    str_attr(&item, "source_row_id")
+                        .unwrap_or_default()
+                        .trim_start_matches("DAY#")
+                        .to_string()
+                });
+                days.push(crate::models::SettlementDay {
+                    day,
+                    complete: bool_attr(&item, "complete").unwrap_or(false),
+                    expected_count: num_attr(&item, "expected_count").unwrap_or(0) as u32,
+                    expected_total_cents: num_attr(&item, "expected_total_cents").unwrap_or(0),
+                    overdue_logged: bool_attr(&item, "overdue_logged").unwrap_or(false),
+                });
+            }
+            start = out.last_evaluated_key;
+            if start.is_none() {
+                break;
+            }
         }
         Ok(days)
     }
@@ -935,7 +940,7 @@ fn delivery_sk(method_id: &str, status: &str) -> String {
 impl DeliveryStore for AwsDeliveryStore {
     async fn put_pending(&self, records: &[DeliveryRecord]) -> Result<(), StoreError> {
         for record in records {
-            let _ = self
+            let result = self
                 .client
                 .put_item()
                 .table_name(&self.table)
@@ -964,25 +969,42 @@ impl DeliveryStore for AwsDeliveryStore {
                 .condition_expression("attribute_not_exists(internal_id)")
                 .send()
                 .await;
+            match result {
+                Ok(_) => {}
+                Err(err) => {
+                    if !err
+                        .into_service_error()
+                        .is_conditional_check_failed_exception()
+                    {
+                        return Err(StoreError::Backend);
+                    }
+                }
+            }
         }
         Ok(())
     }
 
     async fn list_for_scan(&self, internal_id: &str) -> Result<Vec<DeliveryRecord>, StoreError> {
-        let out = self
-            .client
-            .query()
-            .table_name(&self.table)
-            .key_condition_expression("internal_id = :id")
-            .expression_attribute_values(":id", AttributeValue::S(internal_id.to_string()))
-            .send()
-            .await
-            .map_err(|_| StoreError::Backend)?;
-        out.items
-            .unwrap_or_default()
-            .iter()
-            .map(delivery_from_item)
-            .collect()
+        let mut items = Vec::new();
+        let mut start = None;
+        loop {
+            let out = self
+                .client
+                .query()
+                .table_name(&self.table)
+                .key_condition_expression("internal_id = :id")
+                .expression_attribute_values(":id", AttributeValue::S(internal_id.to_string()))
+                .set_exclusive_start_key(start)
+                .send()
+                .await
+                .map_err(|_| StoreError::Backend)?;
+            items.extend(out.items.unwrap_or_default());
+            start = out.last_evaluated_key;
+            if start.is_none() {
+                break;
+            }
+        }
+        items.iter().map(delivery_from_item).collect()
     }
 
     async fn get(
@@ -1083,17 +1105,86 @@ impl DeliveryStore for AwsDeliveryStore {
             .query()
             .table_name(&self.table)
             .index_name("due-index")
-            .key_condition_expression("state = :pending AND next_attempt_at <= :now")
+            .key_condition_expression("#st = :pending AND next_attempt_at <= :now")
+            .expression_attribute_names("#st", "state")
             .expression_attribute_values(":pending", AttributeValue::S("pending".into()))
             .expression_attribute_values(":now", AttributeValue::N(now_unix.to_string()))
             .send()
             .await
             .map_err(|_| StoreError::Backend)?;
-        out.items
+        let mut records: Vec<DeliveryRecord> = out
+            .items
             .unwrap_or_default()
             .iter()
             .map(delivery_from_item)
-            .collect()
+            .collect::<Result<_, _>>()?;
+        let mut start = out.last_evaluated_key;
+        while let Some(key) = start {
+            let page = self
+                .client
+                .query()
+                .table_name(&self.table)
+                .index_name("due-index")
+                .key_condition_expression("#st = :pending AND next_attempt_at <= :now")
+                .expression_attribute_names("#st", "state")
+                .expression_attribute_values(":pending", AttributeValue::S("pending".into()))
+                .expression_attribute_values(":now", AttributeValue::N(now_unix.to_string()))
+                .set_exclusive_start_key(Some(key))
+                .send()
+                .await
+                .map_err(|_| StoreError::Backend)?;
+            for item in page.items.unwrap_or_default() {
+                records.push(delivery_from_item(&item)?);
+            }
+            start = page.last_evaluated_key;
+        }
+        Ok(records
+            .into_iter()
+            .filter(|d| d.lease_until <= now_unix && !d.queued)
+            .collect())
+    }
+
+    async fn claim_lease(
+        &self,
+        internal_id: &str,
+        method_id: &str,
+        status: &str,
+        now_unix: i64,
+        lease_until: i64,
+    ) -> Result<bool, StoreError> {
+        let result = self
+            .client
+            .update_item()
+            .table_name(&self.table)
+            .key("internal_id", AttributeValue::S(internal_id.to_string()))
+            .key(
+                "method_status",
+                AttributeValue::S(delivery_sk(method_id, status)),
+            )
+            .update_expression("SET lease_until = :until, queued = :q")
+            .condition_expression(
+                "#st = :pending AND (attribute_not_exists(lease_until) OR lease_until <= :now)",
+            )
+            .expression_attribute_names("#st", "state")
+            .expression_attribute_values(":until", AttributeValue::N(lease_until.to_string()))
+            .expression_attribute_values(":q", AttributeValue::Bool(false))
+            .expression_attribute_values(":pending", AttributeValue::S("pending".into()))
+            .expression_attribute_values(":now", AttributeValue::N(now_unix.to_string()))
+            .send()
+            .await;
+        match result {
+            Ok(_) => Ok(true),
+            Err(err) => {
+                if err
+                    .into_service_error()
+                    .is_conditional_check_failed_exception()
+                {
+                    Ok(false)
+                } else {
+                    Err(StoreError::Backend)
+                }
+            }
+        }
     }
 }
 
@@ -1326,16 +1417,55 @@ async fn query_prefix(
     pk: &str,
     prefix: &str,
 ) -> Result<Vec<HashMap<String, AttributeValue>>, StoreError> {
-    let out = client
-        .query()
-        .table_name(table)
-        .key_condition_expression("pk = :pk AND begins_with(sk, :sk)")
-        .expression_attribute_values(":pk", AttributeValue::S(pk.to_string()))
-        .expression_attribute_values(":sk", AttributeValue::S(prefix.to_string()))
-        .send()
-        .await
-        .map_err(|_| StoreError::Backend)?;
-    Ok(out.items.unwrap_or_default())
+    let mut items = Vec::new();
+    let mut start = None;
+    loop {
+        let out = client
+            .query()
+            .table_name(table)
+            .key_condition_expression("pk = :pk AND begins_with(sk, :sk)")
+            .expression_attribute_values(":pk", AttributeValue::S(pk.to_string()))
+            .expression_attribute_values(":sk", AttributeValue::S(prefix.to_string()))
+            .set_exclusive_start_key(start)
+            .send()
+            .await
+            .map_err(|_| StoreError::Backend)?;
+        items.extend(out.items.unwrap_or_default());
+        start = out.last_evaluated_key;
+        if start.is_none() {
+            break;
+        }
+    }
+    Ok(items)
+}
+
+pub async fn query_index_all(
+    client: &DynamoClient,
+    table: &str,
+    index: &str,
+    key_expr: &str,
+    values: Vec<(&str, AttributeValue)>,
+) -> Result<Vec<HashMap<String, AttributeValue>>, StoreError> {
+    let mut items = Vec::new();
+    let mut start = None;
+    loop {
+        let mut req = client
+            .query()
+            .table_name(table)
+            .index_name(index)
+            .key_condition_expression(key_expr)
+            .set_exclusive_start_key(start);
+        for (name, value) in &values {
+            req = req.expression_attribute_values(*name, value.clone());
+        }
+        let out = req.send().await.map_err(|_| StoreError::Backend)?;
+        items.extend(out.items.unwrap_or_default());
+        start = out.last_evaluated_key;
+        if start.is_none() {
+            break;
+        }
+    }
+    Ok(items)
 }
 
 fn str_attr(item: &HashMap<String, AttributeValue>, key: &str) -> Option<String> {
@@ -1366,4 +1496,318 @@ fn string_list_attr(item: &HashMap<String, AttributeValue>, key: &str) -> Vec<St
 
 pub fn required_env(name: &str) -> Result<String, String> {
     std::env::var(name).map_err(|_| format!("missing env {name}"))
+}
+
+pub struct AwsAtomicStore {
+    client: DynamoClient,
+    scans_table: String,
+    settlement_table: String,
+    deliveries_table: String,
+}
+
+impl AwsAtomicStore {
+    pub fn new(
+        client: DynamoClient,
+        scans_table: String,
+        settlement_table: String,
+        deliveries_table: String,
+    ) -> Self {
+        Self {
+            client,
+            scans_table,
+            settlement_table,
+            deliveries_table,
+        }
+    }
+}
+
+fn scan_item(record: &ScanRecord) -> HashMap<String, AttributeValue> {
+    let mut item = HashMap::new();
+    item.insert(
+        "dedup_key".into(),
+        AttributeValue::S(record.dedup_key.clone()),
+    );
+    item.insert(
+        "internal_id".into(),
+        AttributeValue::S(record.internal_id.clone()),
+    );
+    item.insert(
+        "terminal_id".into(),
+        AttributeValue::S(record.terminal_id.clone()),
+    );
+    item.insert(
+        "amount_cents".into(),
+        AttributeValue::N(record.amount_cents.to_string()),
+    );
+    item.insert(
+        "currency".into(),
+        AttributeValue::S(record.currency.clone()),
+    );
+    item.insert(
+        "scanned_at".into(),
+        AttributeValue::S(record.scanned_at.clone()),
+    );
+    item.insert(
+        "outcome".into(),
+        AttributeValue::S(match record.outcome {
+            ScanOutcome::Rejected => "Rejected".into(),
+            _ => "Done".into(),
+        }),
+    );
+    item.insert(
+        "date_time".into(),
+        AttributeValue::S(record.date_time.clone()),
+    );
+    item.insert("uti".into(), AttributeValue::S(record.uti.clone()));
+    item.insert("rrn".into(), AttributeValue::S(record.rrn.clone()));
+    item.insert(
+        "auth_code".into(),
+        AttributeValue::S(record.auth_code.clone()),
+    );
+    item.insert(
+        "response_code".into(),
+        AttributeValue::S(record.response_code.clone()),
+    );
+    item.insert(
+        "profile_id".into(),
+        AttributeValue::S(record.profile_id.clone()),
+    );
+    item.insert(
+        "terminal_known".into(),
+        AttributeValue::Bool(record.terminal_known),
+    );
+    item.insert(
+        "check_status".into(),
+        AttributeValue::S(record.check_status.as_str().into()),
+    );
+    item.insert(
+        "callbacks_eligible".into(),
+        AttributeValue::Bool(record.callbacks_eligible),
+    );
+    item.insert(
+        "event_seq".into(),
+        AttributeValue::N(record.event_seq.to_string()),
+    );
+    item.insert(
+        "receipt_day".into(),
+        AttributeValue::S(record.receipt_day.clone()),
+    );
+    item.insert("review".into(), AttributeValue::Bool(record.review));
+    item.insert(
+        "scanned_rrn".into(),
+        AttributeValue::S(record.scanned_rrn.clone()),
+    );
+    item.insert(
+        "scanned_auth_code".into(),
+        AttributeValue::S(record.scanned_auth_code.clone()),
+    );
+    if let Some(v) = &record.masked_pan_last4 {
+        item.insert("masked_pan_last4".into(), AttributeValue::S(v.clone()));
+    }
+    if let Some(v) = &record.tsn {
+        item.insert("tsn".into(), AttributeValue::S(v.clone()));
+    }
+    if let Some(v) = &record.video_object_key {
+        item.insert("video_object_key".into(), AttributeValue::S(v.clone()));
+    }
+    if let Some(v) = &record.vendor_id {
+        item.insert("vendor_id".into(), AttributeValue::S(v.clone()));
+    }
+    item
+}
+
+fn delivery_item(record: &DeliveryRecord) -> HashMap<String, AttributeValue> {
+    let mut item = HashMap::new();
+    item.insert(
+        "internal_id".into(),
+        AttributeValue::S(record.internal_id.clone()),
+    );
+    item.insert(
+        "method_status".into(),
+        AttributeValue::S(delivery_sk(&record.method_id, &record.status)),
+    );
+    item.insert(
+        "method_id".into(),
+        AttributeValue::S(record.method_id.clone()),
+    );
+    item.insert("status".into(), AttributeValue::S(record.status.clone()));
+    item.insert(
+        "method_kind".into(),
+        AttributeValue::S(record.method_kind.clone()),
+    );
+    item.insert(
+        "dedup_key".into(),
+        AttributeValue::S(record.dedup_key.clone()),
+    );
+    item.insert(
+        "vendor_id".into(),
+        AttributeValue::S(record.vendor_id.clone()),
+    );
+    item.insert(
+        "state".into(),
+        AttributeValue::S(record.state.as_str().into()),
+    );
+    item.insert(
+        "attempts".into(),
+        AttributeValue::N(record.attempts.to_string()),
+    );
+    item.insert(
+        "next_attempt_at".into(),
+        AttributeValue::N(record.next_attempt_at.to_string()),
+    );
+    item.insert(
+        "created_at".into(),
+        AttributeValue::N(record.created_at.to_string()),
+    );
+    item.insert("lease_until".into(), AttributeValue::N("0".into()));
+    item.insert("queued".into(), AttributeValue::Bool(false));
+    item
+}
+
+#[async_trait]
+impl AtomicStore for AwsAtomicStore {
+    async fn create_scan_with_deliveries(
+        &self,
+        record: ScanRecord,
+        deliveries: &[DeliveryRecord],
+    ) -> Result<ScanInsert, StoreError> {
+        let mut tx = self.client.transact_write_items().transact_items(
+            aws_sdk_dynamodb::types::TransactWriteItem::builder()
+                .put(
+                    aws_sdk_dynamodb::types::Put::builder()
+                        .table_name(&self.scans_table)
+                        .set_item(Some(scan_item(&record)))
+                        .condition_expression("attribute_not_exists(dedup_key)")
+                        .build()
+                        .map_err(|_| StoreError::Backend)?,
+                )
+                .build(),
+        );
+        for delivery in deliveries {
+            tx = tx.transact_items(
+                aws_sdk_dynamodb::types::TransactWriteItem::builder()
+                    .put(
+                        aws_sdk_dynamodb::types::Put::builder()
+                            .table_name(&self.deliveries_table)
+                            .set_item(Some(delivery_item(delivery)))
+                            .condition_expression("attribute_not_exists(internal_id)")
+                            .build()
+                            .map_err(|_| StoreError::Backend)?,
+                    )
+                    .build(),
+            );
+        }
+        match tx.send().await {
+            Ok(_) => Ok(ScanInsert::Created(record)),
+            Err(_) => {
+                let scans = AwsScanStore::new(self.client.clone(), self.scans_table.clone());
+                match scans.get_by_dedup(&record.dedup_key).await {
+                    Ok(existing) => Ok(ScanInsert::Duplicate(existing)),
+                    Err(_) => Err(StoreError::Backend),
+                }
+            }
+        }
+    }
+
+    async fn commit_payment(
+        &self,
+        expected_seq: u64,
+        next: &ScanRecord,
+        claim_row_id: Option<&str>,
+        deliveries: &[DeliveryRecord],
+    ) -> Result<(), StoreError> {
+        let mut update = String::from(
+            "SET check_status = :status, event_seq = :seq, review = :review, tolerant_match = :tol",
+        );
+        let mut values = HashMap::new();
+        values.insert(
+            ":status".into(),
+            AttributeValue::S(next.check_status.as_str().into()),
+        );
+        values.insert(":seq".into(), AttributeValue::N(next.event_seq.to_string()));
+        values.insert(":review".into(), AttributeValue::Bool(next.review));
+        values.insert(":tol".into(), AttributeValue::Bool(next.tolerant_match));
+        values.insert(
+            ":expected".into(),
+            AttributeValue::N(expected_seq.to_string()),
+        );
+        values.insert(":confirmed".into(), AttributeValue::S("confirmed".into()));
+        values.insert(":one".into(), AttributeValue::N("1".into()));
+        if let Some(at) = &next.confirmed_at {
+            update.push_str(", confirmed_at = :at");
+            values.insert(":at".into(), AttributeValue::S(at.clone()));
+        }
+        if let Some(reason) = &next.failure_reason {
+            update.push_str(", failure_reason = :reason");
+            values.insert(":reason".into(), AttributeValue::S(reason.clone()));
+        }
+        if let Some(amount) = next.settled_amount_cents {
+            update.push_str(", settled_amount_cents = :settled");
+            values.insert(":settled".into(), AttributeValue::N(amount.to_string()));
+        }
+        if let Some(row) = &next.matched_row_id {
+            update.push_str(", matched_row_id = :row");
+            values.insert(":row".into(), AttributeValue::S(row.clone()));
+        }
+        if let Some(rrn) = &next.settlement_rrn {
+            update.push_str(", settlement_rrn = :srrn");
+            values.insert(":srrn".into(), AttributeValue::S(rrn.clone()));
+        }
+        if let Some(dup) = &next.duplicate_of {
+            update.push_str(", duplicate_of = :dup");
+            values.insert(":dup".into(), AttributeValue::S(dup.clone()));
+        }
+        let mut tx = self.client.transact_write_items().transact_items(
+            aws_sdk_dynamodb::types::TransactWriteItem::builder()
+                .update(
+                    aws_sdk_dynamodb::types::Update::builder()
+                        .table_name(&self.scans_table)
+                        .key("dedup_key", AttributeValue::S(next.dedup_key.clone()))
+                        .update_expression(update)
+                        .condition_expression(
+                            "(attribute_not_exists(event_seq) AND :expected = :one OR event_seq = :expected) AND (attribute_not_exists(check_status) OR check_status <> :confirmed OR :status = :confirmed)",
+                        )
+                        .set_expression_attribute_values(Some(values))
+                        .build()
+                        .map_err(|_| StoreError::Backend)?,
+                )
+                .build(),
+        );
+        if let Some(row_id) = claim_row_id {
+            let mut claim_values = HashMap::new();
+            claim_values.insert(":id".into(), AttributeValue::S(next.internal_id.clone()));
+            tx = tx.transact_items(
+                aws_sdk_dynamodb::types::TransactWriteItem::builder()
+                    .update(
+                        aws_sdk_dynamodb::types::Update::builder()
+                            .table_name(&self.settlement_table)
+                            .key("source_row_id", AttributeValue::S(row_id.to_string()))
+                            .update_expression("SET matched_internal_id = :id")
+                            .condition_expression(
+                                "attribute_not_exists(matched_internal_id) OR matched_internal_id = :id",
+                            )
+                            .set_expression_attribute_values(Some(claim_values))
+                            .build()
+                            .map_err(|_| StoreError::Backend)?,
+                    )
+                    .build(),
+            );
+        }
+        for delivery in deliveries {
+            tx = tx.transact_items(
+                aws_sdk_dynamodb::types::TransactWriteItem::builder()
+                    .put(
+                        aws_sdk_dynamodb::types::Put::builder()
+                            .table_name(&self.deliveries_table)
+                            .set_item(Some(delivery_item(delivery)))
+                            .condition_expression("attribute_not_exists(internal_id)")
+                            .build()
+                            .map_err(|_| StoreError::Backend)?,
+                    )
+                    .build(),
+            );
+        }
+        tx.send().await.map_err(|_| StoreError::Conflict)?;
+        Ok(())
+    }
 }
