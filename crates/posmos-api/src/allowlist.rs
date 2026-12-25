@@ -239,6 +239,7 @@ where
                 last_modified,
             }) => {
                 if bytes.len() > ALLOW_LIST_MAX_BYTES {
+                    tracing::warn!("allow list download failed: body too large");
                     if let Some(kept) = keep_list_if_fresh(prev, now, max_age_secs) {
                         lists.push(kept);
                     }
@@ -254,6 +255,7 @@ where
                         fetched_at: now,
                     }),
                     None => {
+                        tracing::warn!("allow list download failed: body not understood");
                         if let Some(kept) = keep_list_if_fresh(prev, now, max_age_secs) {
                             lists.push(kept);
                         }
@@ -261,6 +263,7 @@ where
                 }
             }
             Err(_) => {
+                tracing::warn!("allow list download failed");
                 if let Some(kept) = keep_list_if_fresh(prev, now, max_age_secs) {
                     lists.push(kept);
                 }
@@ -344,20 +347,43 @@ fn keep_list_if_fresh(
     }
 }
 
-pub struct HttpListFetcher {
-    _client: reqwest::Client,
-}
+/// Sent with every allow-list download. Some hosts refuse requests that carry no User-Agent.
+pub const ALLOW_LIST_USER_AGENT: &str = "posmos/1";
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct HttpListFetcher;
 
 impl HttpListFetcher {
     pub fn new() -> Result<Self, StoreError> {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(5))
-            .redirect(reqwest::redirect::Policy::none())
-            .https_only(true)
-            .build()
-            .map_err(|_| StoreError::Backend)?;
-        Ok(Self { _client: client })
+        Ok(Self)
     }
+}
+
+pub fn list_client_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .redirect(reqwest::redirect::Policy::none())
+        .https_only(true)
+        .user_agent(ALLOW_LIST_USER_AGENT)
+}
+
+/// Builds the download request, including conditional headers, without sending it.
+pub fn build_list_request(
+    client: &reqwest::Client,
+    url: &str,
+    etag: Option<&str>,
+    last_modified: Option<&str>,
+) -> Result<reqwest::Request, StoreError> {
+    let mut req = client
+        .get(url)
+        .header(reqwest::header::USER_AGENT, ALLOW_LIST_USER_AGENT);
+    if let Some(tag) = etag {
+        req = req.header("If-None-Match", tag);
+    }
+    if let Some(lm) = last_modified {
+        req = req.header("If-Modified-Since", lm);
+    }
+    req.build().map_err(|_| StoreError::Backend)
 }
 
 #[async_trait]
@@ -383,21 +409,15 @@ impl ListFetcher for HttpListFetcher {
         if addrs.is_empty() || !addrs.iter().copied().all(crate::ip::is_public_ip) {
             return Err(StoreError::Backend);
         }
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(5))
-            .redirect(reqwest::redirect::Policy::none())
-            .https_only(true)
+        let client = list_client_builder()
             .resolve(&host, std::net::SocketAddr::new(addrs[0], 443))
             .build()
             .map_err(|_| StoreError::Backend)?;
-        let mut req = client.get(url);
-        if let Some(tag) = etag {
-            req = req.header("If-None-Match", tag);
-        }
-        if let Some(lm) = last_modified {
-            req = req.header("If-Modified-Since", lm);
-        }
-        let mut response = req.send().await.map_err(|_| StoreError::Backend)?;
+        let request = build_list_request(&client, url, etag, last_modified)?;
+        let mut response = client
+            .execute(request)
+            .await
+            .map_err(|_| StoreError::Backend)?;
         if response.status().as_u16() == 304 {
             return Ok(ListFetch::NotModified);
         }
