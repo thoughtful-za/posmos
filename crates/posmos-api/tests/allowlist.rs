@@ -330,3 +330,29 @@ async fn not_modified_keeps_list_and_changed_etag_replaces_it() {
     assert!(!ip_allowed(&replaced, "203.0.113.10".parse().unwrap()));
     assert!(ip_allowed(&replaced, "203.0.113.20".parse().unwrap()));
 }
+
+#[test]
+fn list_download_request_carries_user_agent() {
+    let client = posmos_api::allowlist::list_client_builder()
+        .build()
+        .unwrap();
+    let request = posmos_api::allowlist::build_list_request(
+        &client,
+        "https://lists.example.com/allow.json",
+        Some("\"v1\""),
+        None,
+    )
+    .unwrap();
+    let agent = request
+        .headers()
+        .get(reqwest::header::USER_AGENT)
+        .and_then(|v| v.to_str().ok());
+    assert_eq!(agent, Some("posmos/1"));
+    assert_eq!(
+        request
+            .headers()
+            .get(reqwest::header::IF_NONE_MATCH)
+            .and_then(|v| v.to_str().ok()),
+        Some("\"v1\"")
+    );
+}
