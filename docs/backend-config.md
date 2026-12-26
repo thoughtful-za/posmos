@@ -156,11 +156,16 @@ sk = META
 enabled = true
 vendor_id = vendor-demo-a
 currency = XXX
+terminal_user = till-demo-1
 ```
 
 Lookup by terminal id is a direct read. A terminal belongs to at most one
-vendor. Terminal lists, callback URLs, and secrets are never returned to the
-SDK.
+vendor. `terminal_user` is optional. Absent or empty means none, so existing
+terminal records keep working. Set it with `add-terminal --terminal-user`,
+`move-terminal --terminal-user`, or `set-terminal-user --user`. Clear it with
+`set-terminal-user --clear` or an empty `--terminal-user` / `--user` value.
+Whitespace is trimmed. Terminal lists, callback URLs, and secrets are never
+returned to the SDK.
 
 ## Vendor setup
 
@@ -177,7 +182,17 @@ CONFIG_TABLE=posmos-config-demo cargo run -p posmos-api --bin posmos-vendor -- \
   set-callback --id vendor-demo-a --url https://callbacks.example.invalid/posmos
 
 CONFIG_TABLE=posmos-config-demo cargo run -p posmos-api --bin posmos-vendor -- \
-  add-terminal --id vendor-demo-a --terminal TERM-DEMO-001 --currency XXX
+  add-terminal --id vendor-demo-a --terminal TERM-DEMO-001 --currency XXX \
+  --terminal-user till-demo-1
+
+CONFIG_TABLE=posmos-config-demo cargo run -p posmos-api --bin posmos-vendor -- \
+  set-terminal-user --terminal TERM-DEMO-001 --user till-demo-1
+
+CONFIG_TABLE=posmos-config-demo cargo run -p posmos-api --bin posmos-vendor -- \
+  set-terminal-user --terminal TERM-DEMO-001 --clear
+
+CONFIG_TABLE=posmos-config-demo cargo run -p posmos-api --bin posmos-vendor -- \
+  set-name --id vendor-demo-a --name "vendor-a.example.invalid"
 
 CONFIG_TABLE=posmos-config-demo cargo run -p posmos-api --bin posmos-vendor -- \
   set-max-age --id vendor-demo-a --hours 72 --until-end-of-day
@@ -187,7 +202,9 @@ CONFIG_TABLE=posmos-config-demo cargo run -p posmos-api --bin posmos-vendor -- \
 ```
 
 The tool writes new secrets to a file with owner-only permissions and does not
-print them. `show` hides secrets. Moving a terminal owned by another vendor
+print them. `show` hides secrets and lists the vendor's terminals, including
+`terminal_user`. `set-name` updates `display_name` without changing
+`vendor_id` or rotating keys. Moving a terminal owned by another vendor
 requires `--force`.
 
 Payments held for internal review stay `loaded` in public responses. List and
@@ -230,7 +247,10 @@ and `day = <day>`, with GSI `day-record-index` (`day_bucket`, `day`).
 
 No item rewrite is required. Existing scans count as `loaded` when
 `check_status` is absent. They can be confirmed later and must not trigger
-callbacks (`callbacks_eligible` is treated as false when absent).
+callbacks (`callbacks_eligible` is treated as false when absent). New scans
+store `vendor_id` and, when the terminal has one, `terminal_user`. Older
+scans that only have `terminal_id` still resolve `vendor` and
+`terminal_user` on `/check` from the current terminal and vendor records.
 
 ## Deliveries
 
@@ -302,11 +322,17 @@ and is not implemented.
 ## `/check`
 
 `GET /check/{payment_id}` needs no login. The body contains only
-`payment_id`, `status`, `amount`, `currency`, `terminal_id`, `paid_at`,
-`scanned_at`, `confirmed_at`, `failure_reason` when failed, `event_seq`, and
-`delivery`. Status is `loaded`, `confirmed`, or `failed`. Rejected scans
-return 404 on `/check`.
-`settled_amount_cents` and `duplicate_of` are never returned here.
+`payment_id`, `status`, `amount`, `currency`, `terminal_id`, `vendor`,
+`paid_at`, `scanned_at`, `confirmed_at`, `failure_reason` when failed,
+`event_seq`, `delivery`, and `terminal_user` when set. `vendor` is the
+vendor `display_name` when that value is non-empty (for example
+`vendor-a.example.invalid`), otherwise the `vendor_id`. It is `null` only
+when the scan has no vendor. `terminal_user` is omitted when unset. Existing
+scans that stored only `terminal_id` / `vendor_id` resolve both fields from
+the terminal and vendor records. Status is `loaded`, `confirmed`, or
+`failed`. Rejected scans return 404 on `/check`.
+`settled_amount_cents` and `duplicate_of` are never returned here. Card
+digits, RRN, auth code, UTI, and video keys are never returned here.
 
 If the miss counter store is unavailable, `/check` returns 503 and does not
 skip the block. Scanning is unaffected.
@@ -323,11 +349,13 @@ Lookups read the compiled snapshot and do not fetch lists or DNS.
 
 Receivers get callbacks for `loaded`, `confirmed` and `failed`. Every callback
 includes `paid_at`, the slip date and time as RFC 3339 with `+02:00`, the same
-value `/check` returns. `scanned_at` can fall on a later day. A failed
-callback includes `failure_reason`. If that reason later changes, a new
-failed callback is sent once for the new reason. The same reason is not sent
-twice. For `amount_mismatch`, the signed callback and the authenticated scan
-response include `settled_amount_cents`. `/check` does not.
+value `/check` returns. `scanned_at` can fall on a later day. When the scan
+or its terminal has `terminal_user`, the callback includes that field.
+Callbacks omit `terminal_user` when it is unset, so existing receivers stay
+compatible. A failed callback includes `failure_reason`. If that reason later
+changes, a new failed callback is sent once for the new reason. The same
+reason is not sent twice. For `amount_mismatch`, the signed callback and the
+authenticated scan response include `settled_amount_cents`. `/check` does not.
 
 Every callback includes `event_seq`, which increases when the payment status
 or failure reason changes. Order is not guaranteed. Treat

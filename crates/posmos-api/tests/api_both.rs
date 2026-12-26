@@ -166,6 +166,7 @@ both!(rejected_scan_is_not_a_payment_on_check, backend, {
         terminal_known: true,
         check_status: posmos_api::models::CheckStatus::Rejected,
         vendor_id: Some("vendor-demo-a".into()),
+        terminal_user: None,
         confirmed_at: None,
         callbacks_eligible: false,
         failure_reason: None,

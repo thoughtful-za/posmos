@@ -24,6 +24,7 @@ fn scan() -> ScanRecord {
         terminal_known: true,
         check_status: CheckStatus::Loaded,
         vendor_id: Some("vendor-demo-a".into()),
+        terminal_user: None,
         confirmed_at: None,
         callbacks_eligible: true,
         failure_reason: None,
@@ -176,6 +177,22 @@ fn callback_includes_paid_at_across_midnight() {
     let text = String::from_utf8(webhook_payload(&record, "loaded").unwrap()).unwrap();
     assert!(text.contains("2026-12-20T23:59:01+02:00"));
     assert!(text.contains("2026-12-21T00:01:02Z"));
+}
+
+#[test]
+fn callback_omits_terminal_user_when_absent() {
+    let text = String::from_utf8(webhook_payload(&scan(), "loaded").unwrap()).unwrap();
+    assert!(!text.contains("terminal_user"));
+}
+
+#[test]
+fn callback_includes_terminal_user_when_set() {
+    let mut record = scan();
+    record.terminal_user = Some("till-demo-1".into());
+    let body = webhook_payload(&record, "loaded").unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(value["terminal_user"], "till-demo-1");
+    assert_eq!(value["terminal_id"], "TERM-DEMO-001");
 }
 
 #[test]

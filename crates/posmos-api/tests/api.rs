@@ -491,11 +491,14 @@ async fn check_returns_allow_listed_fields_only() {
             "payment_id",
             "scanned_at",
             "status",
-            "terminal_id"
+            "terminal_id",
+            "vendor"
         ]
     );
     assert_eq!(v["status"], "loaded");
     assert_eq!(v["amount"], "125.50");
+    assert_eq!(v["vendor"], "Demo Vendor A");
+    assert!(v.get("terminal_user").is_none());
     assert!(v.get("internal_id").is_none());
     assert!(v.get("rrn").is_none());
     assert!(v.get("settled_amount_cents").is_none());
@@ -641,6 +644,7 @@ async fn other_vendor_scan_omits_duplicate_of() {
             enabled: true,
             vendor_id: Some("vendor-demo-b".into()),
             currency: "XXX".into(),
+            terminal_user: None,
         },
     );
     let backend = Arc::new(backend);
@@ -746,6 +750,7 @@ async fn vendor_key_cannot_submit_another_vendors_terminal() {
             enabled: true,
             vendor_id: Some("vendor-demo-b".into()),
             currency: "XXX".into(),
+            terminal_user: None,
         },
     );
     let backend = Arc::new(backend);
@@ -1202,6 +1207,7 @@ async fn other_vendor_same_slip_does_not_reveal_payment_id() {
             enabled: true,
             vendor_id: Some("vendor-demo-b".into()),
             currency: "XXX".into(),
+            terminal_user: None,
         },
     );
     let backend = Arc::new(backend);
@@ -1264,6 +1270,7 @@ async fn rejected_scan_is_not_a_payment_on_check() {
         terminal_known: true,
         check_status: posmos_api::models::CheckStatus::Rejected,
         vendor_id: Some("vendor-demo-a".into()),
+        terminal_user: None,
         confirmed_at: None,
         callbacks_eligible: false,
         failure_reason: None,
@@ -1453,4 +1460,145 @@ async fn flat_hour_window_rejects_before_end_of_day_when_flag_is_off() {
     .await;
     assert_eq!(thursday_night["outcome"], "Rejected");
     assert_eq!(thursday_night["reason"], "receipt_too_old");
+}
+
+fn loaded_legacy_scan(payment_id: &str) -> posmos_api::models::ScanRecord {
+    posmos_api::models::ScanRecord {
+        dedup_key: format!("dedup-{payment_id}"),
+        internal_id: payment_id.into(),
+        terminal_id: "TERM-DEMO-001".into(),
+        amount_cents: 12550,
+        currency: "XXX".into(),
+        scanned_at: "2026-12-21T00:01:02Z".into(),
+        outcome: posmos_api::models::ScanOutcome::Done,
+        date_time: "2026-12-20T23:59:01".into(),
+        uti: "12345678-9012-4aaa-8000-000000000001".into(),
+        rrn: "123456789012".into(),
+        auth_code: "A1B2C3".into(),
+        response_code: "00".into(),
+        masked_pan_last4: None,
+        tsn: None,
+        profile_id: "emv-thermal-v1".into(),
+        video_object_key: None,
+        terminal_known: true,
+        check_status: posmos_api::models::CheckStatus::Loaded,
+        vendor_id: Some("vendor-demo-a".into()),
+        terminal_user: None,
+        confirmed_at: None,
+        callbacks_eligible: false,
+        failure_reason: None,
+        settled_amount_cents: None,
+        event_seq: 1,
+        review: false,
+        receipt_day: "2026-12-20".into(),
+        matched_row_id: None,
+        tolerant_match: false,
+        scanned_rrn: "123456789012".into(),
+        scanned_auth_code: "A1B2C3".into(),
+        settlement_rrn: None,
+        duplicate_of: None,
+        later_reading_json: None,
+    }
+}
+
+#[tokio::test]
+async fn check_returns_vendor_display_name_and_terminal_user_when_set() {
+    let mut backend = demo_backend();
+    backend
+        .terminals
+        .get_mut("TERM-DEMO-001")
+        .unwrap()
+        .terminal_user = Some("till-demo-1".into());
+    let backend = Arc::new(backend);
+    let api = api_for(backend.clone());
+    let scan = api.handle(signed("POST", "/v1/scans", &scan_body())).await;
+    let created: Value = serde_json::from_slice(&scan.body).unwrap();
+    let id = created["payment_id"].as_str().unwrap();
+    let stored = backend.stored_scan_by_id(id).unwrap();
+    assert_eq!(stored.terminal_user.as_deref(), Some("till-demo-1"));
+    let resp = api
+        .handle(check_req(&format!("/check/{id}"), "203.0.113.10"))
+        .await;
+    assert_eq!(resp.status, 200);
+    let v: Value = serde_json::from_slice(&resp.body).unwrap();
+    assert_eq!(v["vendor"], "Demo Vendor A");
+    assert_eq!(v["terminal_user"], "till-demo-1");
+    assert!(v.get("rrn").is_none());
+    assert!(v.get("auth_code").is_none());
+    assert!(v.get("uti").is_none());
+    assert!(v.get("video_object_key").is_none());
+}
+
+#[tokio::test]
+async fn check_falls_back_to_vendor_id_when_display_name_is_empty() {
+    let backend = demo_backend();
+    backend
+        .vendors
+        .lock()
+        .unwrap()
+        .get_mut("vendor-demo-a")
+        .unwrap()
+        .display_name = "   ".into();
+    let backend = Arc::new(backend);
+    let api = api_for(backend);
+    let scan = api.handle(signed("POST", "/v1/scans", &scan_body())).await;
+    let created: Value = serde_json::from_slice(&scan.body).unwrap();
+    let id = created["payment_id"].as_str().unwrap();
+    let resp = api
+        .handle(check_req(&format!("/check/{id}"), "203.0.113.10"))
+        .await;
+    let v: Value = serde_json::from_slice(&resp.body).unwrap();
+    assert_eq!(v["vendor"], "vendor-demo-a");
+    assert!(v.get("terminal_user").is_none());
+}
+
+#[tokio::test]
+async fn check_resolves_vendor_and_terminal_user_for_legacy_scan() {
+    let mut backend = demo_backend();
+    backend
+        .terminals
+        .get_mut("TERM-DEMO-001")
+        .unwrap()
+        .terminal_user = Some("till-demo-1".into());
+    let mut scan = loaded_legacy_scan("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee");
+    scan.vendor_id = None;
+    scan.terminal_user = None;
+    backend.insert_legacy_scan(scan);
+    let backend = Arc::new(backend);
+    let api = api_for(backend);
+    let resp = api
+        .handle(check_req(
+            "/check/aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+            "203.0.113.10",
+        ))
+        .await;
+    assert_eq!(resp.status, 200);
+    let v: Value = serde_json::from_slice(&resp.body).unwrap();
+    assert_eq!(v["vendor"], "Demo Vendor A");
+    assert_eq!(v["terminal_user"], "till-demo-1");
+}
+
+#[tokio::test]
+async fn check_returns_null_vendor_when_scan_has_no_vendor() {
+    let mut backend = demo_backend();
+    backend.flags.allow_unknown_terminals = true;
+    let backend = Arc::new(backend);
+    let api = api_for(backend);
+    let scan = api
+        .handle(signed(
+            "POST",
+            "/v1/scans",
+            &unknown_terminal_body("TERM-DEMO-099"),
+        ))
+        .await;
+    let created: Value = serde_json::from_slice(&scan.body).unwrap();
+    assert_eq!(created["outcome"], "Done");
+    let id = created["payment_id"].as_str().unwrap();
+    let resp = api
+        .handle(check_req(&format!("/check/{id}"), "203.0.113.10"))
+        .await;
+    assert_eq!(resp.status, 200);
+    let v: Value = serde_json::from_slice(&resp.body).unwrap();
+    assert!(v["vendor"].is_null());
+    assert!(v.get("terminal_user").is_none());
 }

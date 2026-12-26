@@ -266,6 +266,11 @@ async fn deliver(
         }
     };
     let mut scan = scan_now;
+    if scan.terminal_user.is_none() {
+        if let Ok(terminal) = config.terminal(&scan.terminal_id).await {
+            scan.terminal_user = terminal.terminal_user;
+        }
+    }
     if scan.failure_reason.as_deref() == Some("duplicate") {
         if let Some(original_id) = scan.duplicate_of.clone() {
             let visible = match (

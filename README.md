@@ -162,7 +162,7 @@ only.
 | `GET` | `/v1/config` | Client-safe flags only |
 | `POST` | `/v1/scans` | Validate, idempotent write, optional video PUT URL |
 | `POST` | `/v1/faults` | Enabled only when `fault_report_enabled` is true |
-| `GET` | `/check/{payment_id}` | Public payment status. No login. |
+| `GET` | `/check/{payment_id}` | Public payment status. No login. Returns `vendor` (`display_name`, or `vendor_id` if the name is empty) and `terminal_user` when set. |
 
 `POST /v1/scans` returns JSON with:
 
@@ -188,7 +188,8 @@ The scanner UI never displays `internal_id` or extracted receipt fields.
 The callback worker posts signed JSON to the vendor callback URL. Every
 callback has `payment_id`, `amount_cents`, `currency`, `terminal_id`,
 `paid_at` (the slip date and time, RFC 3339 with `+02:00`), `scanned_at`,
-`status`, and `event_seq`. `status` is `loaded`, `confirmed`, or `failed`.
+`status`, and `event_seq`. When the terminal has `terminal_user`, the
+callback includes that optional field. `status` is `loaded`, `confirmed`, or `failed`.
 A `confirmed` callback includes `confirmed_at`. A `failed` callback includes
 `failure_reason` (`not_in_settlement`, `amount_mismatch`, or `duplicate`),
 plus `settled_amount_cents` for `amount_mismatch` and `duplicate_of` for

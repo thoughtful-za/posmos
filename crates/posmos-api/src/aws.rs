@@ -119,12 +119,7 @@ impl ConfigStore for AwsConfigStore {
             "META",
         )
         .await?;
-        Ok(TerminalRecord {
-            terminal_id: terminal_id.to_string(),
-            enabled: bool_attr(&item, "enabled").unwrap_or(false),
-            vendor_id: str_attr(&item, "vendor_id").filter(|s| !s.is_empty()),
-            currency: str_attr(&item, "currency").unwrap_or_else(|| "XXX".to_string()),
-        })
+        Ok(terminal_from_item(terminal_id, &item))
     }
 
     async fn vendor(&self, vendor_id: &str) -> Result<VendorRecord, StoreError> {
@@ -228,6 +223,16 @@ impl ConfigStore for AwsConfigStore {
     }
 }
 
+fn terminal_from_item(terminal_id: &str, item: &HashMap<String, AttributeValue>) -> TerminalRecord {
+    TerminalRecord {
+        terminal_id: terminal_id.to_string(),
+        enabled: bool_attr(item, "enabled").unwrap_or(false),
+        vendor_id: str_attr(item, "vendor_id").filter(|s| !s.is_empty()),
+        currency: str_attr(item, "currency").unwrap_or_else(|| "XXX".to_string()),
+        terminal_user: crate::models::optional_trimmed(str_attr(item, "terminal_user").as_deref()),
+    }
+}
+
 fn vendor_from_item(vendor_id: &str, item: &HashMap<String, AttributeValue>) -> VendorRecord {
     VendorRecord {
         vendor_id: vendor_id.to_string(),
@@ -320,6 +325,9 @@ impl ScanStore for AwsScanStore {
         if let Some(vendor_id) = &record.vendor_id {
             put = put.item("vendor_id", AttributeValue::S(vendor_id.clone()));
         }
+        if let Some(terminal_user) = &record.terminal_user {
+            put = put.item("terminal_user", AttributeValue::S(terminal_user.clone()));
+        }
         let result = put
             .condition_expression("attribute_not_exists(dedup_key)")
             .send()
@@ -373,7 +381,7 @@ impl ScanStore for AwsScanStore {
             .table_name(&self.table)
             .key("dedup_key", AttributeValue::S(record.dedup_key.clone()))
             .update_expression(
-                "SET check_status = :loaded, outcome = :done, callbacks_eligible = :elig, vendor_id = :vendor, currency = :currency",
+                "SET check_status = :loaded, outcome = :done, callbacks_eligible = :elig, vendor_id = :vendor, currency = :currency, terminal_user = :tuser",
             )
             .condition_expression("check_status = :rejected")
             .expression_attribute_values(":loaded", AttributeValue::S("loaded".into()))
@@ -384,6 +392,10 @@ impl ScanStore for AwsScanStore {
                 AttributeValue::S(record.vendor_id.clone().unwrap_or_default()),
             )
             .expression_attribute_values(":currency", AttributeValue::S(record.currency.clone()))
+            .expression_attribute_values(
+                ":tuser",
+                AttributeValue::S(record.terminal_user.clone().unwrap_or_default()),
+            )
             .expression_attribute_values(":rejected", AttributeValue::S("rejected".into()))
             .send()
             .await
@@ -613,6 +625,7 @@ fn scan_from_item(item: &HashMap<String, AttributeValue>) -> Result<ScanRecord, 
             .unwrap_or(true),
         check_status: CheckStatus::parse(&str_attr(item, "check_status").unwrap_or_default()),
         vendor_id: str_attr(item, "vendor_id").filter(|s| !s.is_empty()),
+        terminal_user: crate::models::optional_trimmed(str_attr(item, "terminal_user").as_deref()),
         confirmed_at: str_attr(item, "confirmed_at"),
         callbacks_eligible: bool_attr(item, "callbacks_eligible").unwrap_or(false),
         failure_reason: str_attr(item, "failure_reason"),
@@ -1673,6 +1686,9 @@ fn scan_item(record: &ScanRecord) -> HashMap<String, AttributeValue> {
     if let Some(v) = &record.vendor_id {
         item.insert("vendor_id".into(), AttributeValue::S(v.clone()));
     }
+    if let Some(v) = &record.terminal_user {
+        item.insert("terminal_user".into(), AttributeValue::S(v.clone()));
+    }
     item
 }
 
@@ -1972,5 +1988,34 @@ mod tests {
         assert!(enabled.receipt_age_until_end_of_day);
         let disabled = vendor_from_item("vendor-demo-a", &vendor_item(Some(false)));
         assert!(!disabled.receipt_age_until_end_of_day);
+    }
+
+    fn terminal_item(terminal_user: Option<&str>) -> HashMap<String, AttributeValue> {
+        let mut item = HashMap::new();
+        item.insert("enabled".into(), AttributeValue::Bool(true));
+        item.insert(
+            "vendor_id".into(),
+            AttributeValue::S("vendor-demo-a".into()),
+        );
+        item.insert("currency".into(), AttributeValue::S("XXX".into()));
+        if let Some(user) = terminal_user {
+            item.insert("terminal_user".into(), AttributeValue::S(user.into()));
+        }
+        item
+    }
+
+    #[test]
+    fn terminal_item_without_terminal_user_defaults_to_none() {
+        let terminal = terminal_from_item("TERM-DEMO-001", &terminal_item(None));
+        assert_eq!(terminal.vendor_id.as_deref(), Some("vendor-demo-a"));
+        assert_eq!(terminal.terminal_user, None);
+    }
+
+    #[test]
+    fn terminal_item_round_trips_terminal_user_and_treats_empty_as_none() {
+        let set = terminal_from_item("TERM-DEMO-001", &terminal_item(Some(" till-demo-1 ")));
+        assert_eq!(set.terminal_user.as_deref(), Some("till-demo-1"));
+        let empty = terminal_from_item("TERM-DEMO-001", &terminal_item(Some("   ")));
+        assert_eq!(empty.terminal_user, None);
     }
 }

@@ -40,6 +40,7 @@ fn sample_scan() -> ScanRecord {
         terminal_known: true,
         check_status: CheckStatus::Loaded,
         vendor_id: Some("vendor-demo-a".into()),
+        terminal_user: None,
         confirmed_at: None,
         callbacks_eligible: true,
         failure_reason: None,
@@ -264,4 +265,81 @@ async fn dynamo_vendor_end_of_day_flag_round_trips_and_defaults_false() {
         .unwrap();
     let cleared = config.vendor("vendor-demo-a").await.unwrap();
     assert!(!cleared.receipt_age_until_end_of_day);
+}
+
+#[tokio::test]
+async fn dynamo_terminal_round_trips_optional_terminal_user() {
+    let client = client().await;
+    let prefix = format!("u{}", uuid::Uuid::new_v4().simple());
+    create_tables(&client, &prefix).await.unwrap();
+    let table = table_name(&prefix, CONFIG_TABLE);
+    client
+        .put_item()
+        .table_name(&table)
+        .item(
+            "pk",
+            aws_sdk_dynamodb::types::AttributeValue::S("TERMINAL#TERM-DEMO-001".into()),
+        )
+        .item(
+            "sk",
+            aws_sdk_dynamodb::types::AttributeValue::S("META".into()),
+        )
+        .item(
+            "enabled",
+            aws_sdk_dynamodb::types::AttributeValue::Bool(true),
+        )
+        .item(
+            "vendor_id",
+            aws_sdk_dynamodb::types::AttributeValue::S("vendor-demo-a".into()),
+        )
+        .item(
+            "currency",
+            aws_sdk_dynamodb::types::AttributeValue::S("XXX".into()),
+        )
+        .send()
+        .await
+        .unwrap();
+    let config = AwsConfigStore::new(client.clone(), table.clone());
+    let missing = config.terminal("TERM-DEMO-001").await.unwrap();
+    assert_eq!(missing.terminal_user, None);
+
+    client
+        .update_item()
+        .table_name(&table)
+        .key(
+            "pk",
+            aws_sdk_dynamodb::types::AttributeValue::S("TERMINAL#TERM-DEMO-001".into()),
+        )
+        .key(
+            "sk",
+            aws_sdk_dynamodb::types::AttributeValue::S("META".into()),
+        )
+        .update_expression("SET terminal_user = :u")
+        .expression_attribute_values(
+            ":u",
+            aws_sdk_dynamodb::types::AttributeValue::S("till-demo-1".into()),
+        )
+        .send()
+        .await
+        .unwrap();
+    let set = config.terminal("TERM-DEMO-001").await.unwrap();
+    assert_eq!(set.terminal_user.as_deref(), Some("till-demo-1"));
+
+    client
+        .update_item()
+        .table_name(&table)
+        .key(
+            "pk",
+            aws_sdk_dynamodb::types::AttributeValue::S("TERMINAL#TERM-DEMO-001".into()),
+        )
+        .key(
+            "sk",
+            aws_sdk_dynamodb::types::AttributeValue::S("META".into()),
+        )
+        .update_expression("REMOVE terminal_user")
+        .send()
+        .await
+        .unwrap();
+    let cleared = config.terminal("TERM-DEMO-001").await.unwrap();
+    assert_eq!(cleared.terminal_user, None);
 }

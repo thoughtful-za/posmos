@@ -70,6 +70,14 @@ pub fn webhook_payload(scan: &ScanRecord, status: &str) -> Result<Vec<u8>, Strin
         "status": status,
     });
     value["event_seq"] = serde_json::Value::from(scan.event_seq);
+    if let Some(terminal_user) = scan
+        .terminal_user
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        value["terminal_user"] = serde_json::Value::String(terminal_user.to_string());
+    }
     if status == "confirmed" {
         if let Some(at) = &scan.confirmed_at {
             value["confirmed_at"] = serde_json::Value::String(at.clone());
