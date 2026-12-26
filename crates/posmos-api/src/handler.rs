@@ -36,6 +36,9 @@ pub struct ApiState<C, S, F, M, Q, D, L, T, A> {
     pub limits: Arc<L>,
     pub settlements: Arc<T>,
     pub atomic: Arc<A>,
+    /// Optional CloudFront origin-verify secret. Blank or unset disables
+    /// trusting `CloudFront-Viewer-Address`.
+    pub origin_verify_secret: Option<String>,
 }
 
 pub struct ApiRequest {
@@ -44,8 +47,8 @@ pub struct ApiRequest {
     pub headers: HashMap<String, String>,
     pub body: Vec<u8>,
     pub now_unix: i64,
-    /// API Gateway `sourceIp`. `/check` prefers `CloudFront-Viewer-Address`
-    /// when that header parses, and never trusts `X-Forwarded-For`.
+    /// API Gateway `sourceIp`. `/check` uses `CloudFront-Viewer-Address` only
+    /// after origin verify succeeds, and never trusts `X-Forwarded-For`.
     pub source_ip: Option<String>,
 }
 
@@ -921,7 +924,11 @@ where
             return check_unavailable();
         }
 
-        let client_ip = check_client_ip(&req.headers, req.source_ip.as_deref());
+        let client_ip = check_client_ip(
+            &req.headers,
+            req.source_ip.as_deref(),
+            self.origin_verify_secret.as_deref(),
+        );
         let allowlisted = match (client_ip, self.config.allow_list_snapshot().await) {
             (Some(ip), Ok(snapshot))
                 if snapshot_fresh(&snapshot, req.now_unix, flags.allow_list_max_age_secs) =>

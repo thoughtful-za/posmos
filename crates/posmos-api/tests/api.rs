@@ -58,6 +58,7 @@ fn state() -> (
         limits: backend.clone(),
         settlements: backend.clone(),
         atomic: backend.clone(),
+        origin_verify_secret: None,
     };
     (backend, api)
 }
@@ -261,6 +262,7 @@ fn open_state() -> (
         limits: backend.clone(),
         settlements: backend.clone(),
         atomic: backend.clone(),
+        origin_verify_secret: None,
     };
     (backend, api)
 }
@@ -335,6 +337,7 @@ async fn disabled_terminal_rejected_even_when_flag_enabled() {
         limits: backend.clone(),
         settlements: backend.clone(),
         atomic: backend.clone(),
+        origin_verify_secret: None,
     };
     let body = scan_body();
     let resp = api.handle(signed("POST", "/v1/scans", &body)).await;
@@ -363,6 +366,7 @@ async fn known_terminal_without_webhook_is_stored_without_callback() {
         limits: backend.clone(),
         settlements: backend.clone(),
         atomic: backend.clone(),
+        origin_verify_secret: None,
     };
     let body = scan_body();
     let resp = api.handle(signed("POST", "/v1/scans", &body)).await;
@@ -667,6 +671,7 @@ async fn other_vendor_scan_omits_duplicate_of() {
         limits: backend.clone(),
         settlements: backend.clone(),
         atomic: backend.clone(),
+        origin_verify_secret: None,
     };
     let first = api.handle(signed("POST", "/v1/scans", &scan_body())).await;
     let original = serde_json::from_slice::<Value>(&first.body).unwrap()["payment_id"]
@@ -773,6 +778,7 @@ async fn vendor_key_cannot_submit_another_vendors_terminal() {
         limits: backend.clone(),
         settlements: backend.clone(),
         atomic: backend.clone(),
+        origin_verify_secret: None,
     };
     let body = unknown_terminal_body("TERM-DEMO-002");
     let ts = chrono::Utc::now().timestamp().to_string();
@@ -882,6 +888,7 @@ fn api_for(
         limits: backend.clone(),
         settlements: backend.clone(),
         atomic: backend,
+        origin_verify_secret: None,
     }
 }
 
@@ -1676,6 +1683,28 @@ async fn check_cache_control_depends_on_status_and_errors() {
         .all(|(name, _)| name != "cache-control"));
 }
 
+const ORIGIN_VERIFY: &str = "demo-origin-verify-not-for-prod";
+
+#[allow(clippy::type_complexity)]
+fn state_with_origin_verify() -> (
+    Arc<MemoryBackend>,
+    ApiState<
+        MemoryBackend,
+        MemoryBackend,
+        MemoryBackend,
+        MemoryBackend,
+        MemoryBackend,
+        MemoryBackend,
+        MemoryBackend,
+        MemoryBackend,
+        MemoryBackend,
+    >,
+) {
+    let (backend, mut api) = state();
+    api.origin_verify_secret = Some(ORIGIN_VERIFY.into());
+    (backend, api)
+}
+
 fn check_req_cloudfront(path: &str, source_ip: &str, viewer: &str) -> ApiRequest {
     let mut req = check_req(path, source_ip);
     req.headers
@@ -1683,13 +1712,20 @@ fn check_req_cloudfront(path: &str, source_ip: &str, viewer: &str) -> ApiRequest
     req
 }
 
+fn check_req_verified_cloudfront(path: &str, source_ip: &str, viewer: &str) -> ApiRequest {
+    let mut req = check_req_cloudfront(path, source_ip, viewer);
+    req.headers
+        .insert("x-origin-verify".into(), ORIGIN_VERIFY.into());
+    req
+}
+
 #[tokio::test]
 async fn check_cloudfront_viewer_address_keys_ipv4_404_blocking() {
-    let (_b, api) = state();
+    let (_b, api) = state_with_origin_verify();
     let edge = "198.51.100.10";
     for i in 0..10 {
         let resp = api
-            .handle(check_req_cloudfront(
+            .handle(check_req_verified_cloudfront(
                 "/check/not-a-uuid",
                 edge,
                 "203.0.113.10:46532",
@@ -1698,7 +1734,7 @@ async fn check_cloudfront_viewer_address_keys_ipv4_404_blocking() {
         assert_eq!(resp.status, 404, "miss {i}");
     }
     let blocked = api
-        .handle(check_req_cloudfront(
+        .handle(check_req_verified_cloudfront(
             "/check/not-a-uuid",
             edge,
             "203.0.113.10:46532",
@@ -1706,7 +1742,7 @@ async fn check_cloudfront_viewer_address_keys_ipv4_404_blocking() {
         .await;
     assert_eq!(blocked.status, 429);
     let other_viewer = api
-        .handle(check_req_cloudfront(
+        .handle(check_req_verified_cloudfront(
             "/check/not-a-uuid",
             edge,
             "203.0.113.20:46532",
@@ -1717,11 +1753,11 @@ async fn check_cloudfront_viewer_address_keys_ipv4_404_blocking() {
 
 #[tokio::test]
 async fn check_cloudfront_viewer_address_keys_ipv6_404_blocking() {
-    let (_b, api) = state();
+    let (_b, api) = state_with_origin_verify();
     let edge = "198.51.100.10";
     for i in 0..10 {
         let resp = api
-            .handle(check_req_cloudfront(
+            .handle(check_req_verified_cloudfront(
                 "/check/not-a-uuid",
                 edge,
                 "[2001:db8:abcd:12::1]:46532",
@@ -1730,7 +1766,7 @@ async fn check_cloudfront_viewer_address_keys_ipv6_404_blocking() {
         assert_eq!(resp.status, 404, "miss {i}");
     }
     let blocked = api
-        .handle(check_req_cloudfront(
+        .handle(check_req_verified_cloudfront(
             "/check/not-a-uuid",
             edge,
             "2001:db8:abcd:12::1:46532",
@@ -1738,13 +1774,50 @@ async fn check_cloudfront_viewer_address_keys_ipv6_404_blocking() {
         .await;
     assert_eq!(blocked.status, 429);
     let other_viewer = api
-        .handle(check_req_cloudfront(
+        .handle(check_req_verified_cloudfront(
             "/check/not-a-uuid",
             edge,
             "[2001:db8:abcd:13::1]:46532",
         ))
         .await;
     assert_eq!(other_viewer.status, 404);
+}
+
+#[tokio::test]
+async fn spoofed_cloudfront_header_without_secret_uses_source_ip() {
+    let (_b, api) = state();
+    let edge = "198.51.100.10";
+    for i in 0..10 {
+        let mut req = check_req_cloudfront("/check/not-a-uuid", edge, "203.0.113.10:46532");
+        req.headers
+            .insert("x-origin-verify".into(), ORIGIN_VERIFY.into());
+        let resp = api.handle(req).await;
+        assert_eq!(resp.status, 404, "miss {i}");
+    }
+    let blocked = api.handle(check_req("/check/not-a-uuid", edge)).await;
+    assert_eq!(blocked.status, 429);
+}
+
+#[tokio::test]
+async fn spoofed_cloudfront_header_with_bad_origin_verify_uses_source_ip() {
+    let (_b, api) = state_with_origin_verify();
+    let edge = "198.51.100.10";
+    for i in 0..10 {
+        let missing = api
+            .handle(check_req_cloudfront(
+                "/check/not-a-uuid",
+                edge,
+                "203.0.113.10:46532",
+            ))
+            .await;
+        assert_eq!(missing.status, 404, "miss {i}");
+    }
+    let mut wrong = check_req_cloudfront("/check/not-a-uuid", edge, "203.0.113.20:46532");
+    wrong
+        .headers
+        .insert("x-origin-verify".into(), "wrong-origin-verify".into());
+    let blocked = api.handle(wrong).await;
+    assert_eq!(blocked.status, 429);
 }
 
 fn allow_list_snapshot(cidrs: &[&str]) -> posmos_api::models::AllowListSnapshot {
@@ -1759,13 +1832,13 @@ fn allow_list_snapshot(cidrs: &[&str]) -> posmos_api::models::AllowListSnapshot 
 
 #[tokio::test]
 async fn check_cloudfront_viewer_address_honours_allow_list() {
-    let (backend, api) = state();
+    let (backend, api) = state_with_origin_verify();
     *backend.allow_list.lock().unwrap() =
         allow_list_snapshot(&["203.0.113.10/32", "2001:db8::10/128"]);
     let edge = "198.51.100.10";
     for _ in 0..11 {
         let ipv4 = api
-            .handle(check_req_cloudfront(
+            .handle(check_req_verified_cloudfront(
                 "/check/not-a-uuid",
                 edge,
                 "203.0.113.10:46532",
@@ -1773,7 +1846,7 @@ async fn check_cloudfront_viewer_address_honours_allow_list() {
             .await;
         assert_eq!(ipv4.status, 404);
         let ipv6 = api
-            .handle(check_req_cloudfront(
+            .handle(check_req_verified_cloudfront(
                 "/check/not-a-uuid",
                 edge,
                 "[2001:db8::10]:46532",

@@ -3,6 +3,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use hmac::{Hmac, Mac};
 use ipnet::IpNet;
 use sha2::Sha256;
+use subtle::ConstantTimeEq;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -72,16 +73,44 @@ fn header_value<'a>(
         .map(|(_, value)| value.as_str())
 }
 
+/// Trim `POSMOS_ORIGIN_VERIFY_SECRET`. Unset or blank means origin verify is off.
+pub fn origin_verify_secret(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+pub fn load_origin_verify_secret() -> Option<String> {
+    origin_verify_secret(std::env::var("POSMOS_ORIGIN_VERIFY_SECRET").ok().as_deref())
+}
+
+fn origin_verify_matches(
+    headers: &std::collections::HashMap<String, String>,
+    secret: Option<&str>,
+) -> bool {
+    let Some(secret) = origin_verify_secret(secret) else {
+        return false;
+    };
+    let Some(presented) = header_value(headers, "x-origin-verify") else {
+        return false;
+    };
+    presented.as_bytes().ct_eq(secret.as_bytes()).into()
+}
+
 /// Client IP for `/check` blocking and allow lists.
-/// Prefer a valid `CloudFront-Viewer-Address`. Otherwise use API Gateway
-/// `sourceIp`. `X-Forwarded-For` is ignored because it can be forged.
+/// Trust `CloudFront-Viewer-Address` only when origin verify is configured
+/// and `X-Origin-Verify` matches. Otherwise use API Gateway `sourceIp`.
+/// `X-Forwarded-For` is ignored because it can be forged.
 pub fn check_client_ip(
     headers: &std::collections::HashMap<String, String>,
     source_ip: Option<&str>,
+    origin_verify_secret: Option<&str>,
 ) -> Option<IpAddr> {
-    if let Some(raw) = header_value(headers, "cloudfront-viewer-address") {
-        if let Some(ip) = parse_cloudfront_viewer_address(raw) {
-            return Some(ip);
+    if origin_verify_matches(headers, origin_verify_secret) {
+        if let Some(raw) = header_value(headers, "cloudfront-viewer-address") {
+            if let Some(ip) = parse_cloudfront_viewer_address(raw) {
+                return Some(ip);
+            }
         }
     }
     source_ip.and_then(parse_client_ip)
@@ -208,24 +237,90 @@ mod tests {
     }
 
     #[test]
-    fn check_client_ip_prefers_cloudfront_viewer_address() {
+    fn check_client_ip_ignores_spoofed_cloudfront_header_without_origin_verify() {
         let mut headers = std::collections::HashMap::new();
         headers.insert(
             "CloudFront-Viewer-Address".into(),
             "203.0.113.10:46532".into(),
         );
         headers.insert("x-forwarded-for".into(), "198.51.100.20".into());
-        assert_eq!(
-            check_client_ip(&headers, Some("198.51.100.10")),
-            Some("203.0.113.10".parse().unwrap())
+        headers.insert(
+            "X-Origin-Verify".into(),
+            "demo-origin-verify-not-for-prod".into(),
         );
-        headers.insert("cloudfront-viewer-address".into(), "not-an-ip".into());
         assert_eq!(
-            check_client_ip(&headers, Some("198.51.100.10")),
+            check_client_ip(&headers, Some("198.51.100.10"), None),
             Some("198.51.100.10".parse().unwrap())
         );
         assert_eq!(
-            check_client_ip(&std::collections::HashMap::new(), Some("198.51.100.10")),
+            check_client_ip(&headers, Some("198.51.100.10"), Some("   ")),
+            Some("198.51.100.10".parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn check_client_ip_ignores_cloudfront_header_when_origin_verify_fails() {
+        let mut headers = std::collections::HashMap::new();
+        headers.insert(
+            "cloudfront-viewer-address".into(),
+            "203.0.113.10:46532".into(),
+        );
+        assert_eq!(
+            check_client_ip(
+                &headers,
+                Some("198.51.100.10"),
+                Some("demo-origin-verify-not-for-prod")
+            ),
+            Some("198.51.100.10".parse().unwrap())
+        );
+        headers.insert("x-origin-verify".into(), "wrong-origin-verify".into());
+        assert_eq!(
+            check_client_ip(
+                &headers,
+                Some("198.51.100.10"),
+                Some("demo-origin-verify-not-for-prod")
+            ),
+            Some("198.51.100.10".parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn check_client_ip_uses_verified_cloudfront_viewer_address() {
+        let secret = "demo-origin-verify-not-for-prod";
+        let mut ipv4 = std::collections::HashMap::new();
+        ipv4.insert(
+            "CloudFront-Viewer-Address".into(),
+            "203.0.113.10:46532".into(),
+        );
+        ipv4.insert("X-Origin-Verify".into(), secret.into());
+        ipv4.insert("x-forwarded-for".into(), "198.51.100.20".into());
+        assert_eq!(
+            check_client_ip(&ipv4, Some("198.51.100.10"), Some(secret)),
+            Some("203.0.113.10".parse().unwrap())
+        );
+
+        let mut ipv6 = std::collections::HashMap::new();
+        ipv6.insert(
+            "cloudfront-viewer-address".into(),
+            "[2001:db8:abcd:12::1]:46532".into(),
+        );
+        ipv6.insert("x-origin-verify".into(), secret.into());
+        assert_eq!(
+            check_client_ip(&ipv6, Some("198.51.100.10"), Some(secret)),
+            Some("2001:db8:abcd:12::1".parse().unwrap())
+        );
+
+        ipv4.insert("CloudFront-Viewer-Address".into(), "not-an-ip".into());
+        assert_eq!(
+            check_client_ip(&ipv4, Some("198.51.100.10"), Some(secret)),
+            Some("198.51.100.10".parse().unwrap())
+        );
+        assert_eq!(
+            check_client_ip(
+                &std::collections::HashMap::new(),
+                Some("198.51.100.10"),
+                Some(secret)
+            ),
             Some("198.51.100.10".parse().unwrap())
         );
     }

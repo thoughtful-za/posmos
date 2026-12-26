@@ -52,6 +52,7 @@ async fn main() -> Result<(), Error> {
             settlement_table,
             deliveries_table,
         )),
+        origin_verify_secret: posmos_api::ip::load_origin_verify_secret(),
     });
 
     run(service_fn(move |req: Request| {

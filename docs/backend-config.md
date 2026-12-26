@@ -21,6 +21,7 @@ own server and have that server call `POST /v1/scans`.
 | `DELIVERIES_TABLE` | Per-scan, per-method, per-status delivery records |
 | `SETTLEMENT_TABLE` | Normalised settlement rows |
 | `CHECK_LIMITS_TABLE` | `/check` miss counters and blocks |
+| `POSMOS_ORIGIN_VERIFY_SECRET` | Optional. When set, `/check` trusts `CloudFront-Viewer-Address` only if `X-Origin-Verify` matches this value. Unset or blank ignores the CloudFront header. |
 
 The API Lambda needs `CONFIG_TABLE`, `SCANS_TABLE`, `FAULTS_TABLE`,
 `MEDIA_BUCKET`, `CALLBACKS_QUEUE_URL`, `DELIVERIES_TABLE`,
@@ -339,10 +340,13 @@ Successful `/check` responses set `Cache-Control`. A `loaded` payment uses
 `public, max-age=3600`. `404`, `429`, and other `/check` errors use
 `Cache-Control: no-store`. Other API endpoints also use `no-store`.
 
-When CloudFront sits in front of `/check/*`, client IP for 404 blocking and
-allow lists comes from `CloudFront-Viewer-Address` (`<ipv4>:<port>`,
-`<ipv6>:<port>`, or `[<ipv6>]:<port>`). If that header is missing or invalid,
-the API uses API Gateway `sourceIp`. `X-Forwarded-For` is ignored.
+When CloudFront sits in front of `/check/*`, set `POSMOS_ORIGIN_VERIFY_SECRET`
+on the API Lambda and configure CloudFront to send the same value as
+`X-Origin-Verify`. Only then does `/check` use `CloudFront-Viewer-Address`
+(`<ipv4>:<port>`, `<ipv6>:<port>`, or `[<ipv6>]:<port>`) for 404 blocking and
+allow lists. If the secret is unset or blank, or the header is missing or
+wrong, the API ignores `CloudFront-Viewer-Address` and uses API Gateway
+`sourceIp`. `X-Forwarded-For` is ignored. Do not commit the secret.
 
 If the miss counter store is unavailable, `/check` returns 503 and does not
 skip the block. Scanning is unaffected.
@@ -421,8 +425,9 @@ Every `/v1/*` call except `/v1/health` requires:
 4. Add GSI `internal_id-index`, `terminal_rrn-index`, `receipt_day-index` and
    `uti-index` on `SCANS_TABLE`.
 5. Add API Gateway route `GET /check/{payment_id}` with no authorizer.
-   CloudFront may sit in front of `/check/*`. Forward
-   `CloudFront-Viewer-Address` so 404 blocking and allow lists see the
+   CloudFront may sit in front of `/check/*`. Set
+   `POSMOS_ORIGIN_VERIFY_SECRET` and have CloudFront send `X-Origin-Verify`
+   plus `CloudFront-Viewer-Address` so 404 blocking and allow lists see the
    viewer IP.
 6. Grant the API Lambda read/write on the new tables and query on the new
    indexes.
