@@ -128,6 +128,80 @@ pub fn hidden_secret(present: bool) -> &'static str {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MaxAgeUpdate {
+    pub vendor_id: String,
+    pub clear: bool,
+    pub hours: Option<u32>,
+    /// `None` leaves the stored end-of-day flag unchanged.
+    pub until_end_of_day: Option<bool>,
+}
+
+pub fn parse_max_age_update(args: &[String]) -> Result<MaxAgeUpdate, AdminError> {
+    let vendor_id =
+        flag_value(args, "--id").ok_or_else(|| AdminError::Invalid("--id is required".into()))?;
+    validate_vendor_id(&vendor_id)?;
+    let clear = has_flag(args, "--clear");
+    let until_end_of_day = has_flag(args, "--until-end-of-day");
+    let exact_hours = has_flag(args, "--exact-hours");
+    if until_end_of_day && exact_hours {
+        return Err(AdminError::Invalid(
+            "choose --until-end-of-day or --exact-hours".into(),
+        ));
+    }
+    if clear {
+        if flag_value(args, "--hours").is_some() || until_end_of_day || exact_hours {
+            return Err(AdminError::Invalid(
+                "--clear cannot be combined with other max-age flags".into(),
+            ));
+        }
+        return Ok(MaxAgeUpdate {
+            vendor_id,
+            clear: true,
+            hours: None,
+            until_end_of_day: None,
+        });
+    }
+    let hours = match flag_value(args, "--hours") {
+        Some(raw) => {
+            let hours: u32 = raw
+                .parse()
+                .map_err(|_| AdminError::Invalid("max receipt age is invalid".into()))?;
+            if hours == 0 || hours > 24 * 30 {
+                return Err(AdminError::Invalid("max receipt age is invalid".into()));
+            }
+            Some(hours)
+        }
+        None => None,
+    };
+    let until_end_of_day = if until_end_of_day {
+        Some(true)
+    } else if exact_hours {
+        Some(false)
+    } else {
+        None
+    };
+    if hours.is_none() && until_end_of_day.is_none() {
+        return Err(AdminError::Invalid("--hours is required".into()));
+    }
+    Ok(MaxAgeUpdate {
+        vendor_id,
+        clear: false,
+        hours,
+        until_end_of_day,
+    })
+}
+
+fn flag_value(args: &[String], name: &str) -> Option<String> {
+    args.windows(2)
+        .find(|pair| pair[0] == name)
+        .map(|pair| pair[1].clone())
+}
+
+fn has_flag(args: &[String], name: &str) -> bool {
+    args.iter().any(|arg| arg == name)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -163,5 +237,51 @@ mod tests {
     fn at_most_two_active_keys() {
         assert!(can_enable_another_key(&[true, true]).is_err());
         assert!(can_enable_another_key(&[true, false]).is_ok());
+    }
+
+    fn args(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| (*value).to_string()).collect()
+    }
+
+    #[test]
+    fn parses_max_age_end_of_day_flags() {
+        let set = parse_max_age_update(&args(&[
+            "--id",
+            "vendor-demo-a",
+            "--hours",
+            "72",
+            "--until-end-of-day",
+        ]))
+        .unwrap();
+        assert_eq!(set.hours, Some(72));
+        assert_eq!(set.until_end_of_day, Some(true));
+        assert!(!set.clear);
+
+        let exact = parse_max_age_update(&args(&[
+            "--id",
+            "vendor-demo-a",
+            "--hours",
+            "72",
+            "--exact-hours",
+        ]))
+        .unwrap();
+        assert_eq!(exact.until_end_of_day, Some(false));
+
+        let flag_only =
+            parse_max_age_update(&args(&["--id", "vendor-demo-a", "--until-end-of-day"])).unwrap();
+        assert_eq!(flag_only.hours, None);
+        assert_eq!(flag_only.until_end_of_day, Some(true));
+
+        let clear = parse_max_age_update(&args(&["--id", "vendor-demo-a", "--clear"])).unwrap();
+        assert!(clear.clear);
+
+        assert!(parse_max_age_update(&args(&[
+            "--id",
+            "vendor-demo-a",
+            "--until-end-of-day",
+            "--exact-hours",
+        ]))
+        .is_err());
+        assert!(parse_max_age_update(&args(&["--id", "vendor-demo-a"])).is_err());
     }
 }

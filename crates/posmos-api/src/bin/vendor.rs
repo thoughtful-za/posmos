@@ -4,9 +4,9 @@ use std::path::PathBuf;
 use aws_sdk_dynamodb::types::AttributeValue;
 use posmos_api::auth::sha256_hex;
 use posmos_api::vendor_admin::{
-    can_enable_another_key, generate_secret, hidden_secret, parse_statuses, refuse_takeover,
-    validate_callback_url, validate_display_name, validate_secrets_differ, validate_terminal_id,
-    validate_vendor_id, write_secret_file,
+    can_enable_another_key, generate_secret, hidden_secret, parse_max_age_update, parse_statuses,
+    refuse_takeover, validate_callback_url, validate_display_name, validate_secrets_differ,
+    validate_terminal_id, validate_vendor_id, write_secret_file,
 };
 
 #[tokio::main]
@@ -369,6 +369,17 @@ async fn show(
     println!("display_name={}", vendor.display_name);
     println!("enabled={}", vendor.enabled);
     println!(
+        "max_receipt_age_hours={}",
+        vendor
+            .max_receipt_age_hours
+            .map(|hours| hours.to_string())
+            .unwrap_or_else(|| "(global)".into())
+    );
+    println!(
+        "receipt_age_until_end_of_day={}",
+        vendor.receipt_age_until_end_of_day
+    );
+    println!(
         "callback_url={}",
         vendor.callback_url.unwrap_or_else(|| "(none)".into())
     );
@@ -391,6 +402,8 @@ struct VendorView {
     vendor_id: String,
     display_name: String,
     enabled: bool,
+    max_receipt_age_hours: Option<u32>,
+    receipt_age_until_end_of_day: bool,
     callback_url: Option<String>,
     callback_secret: Option<String>,
 }
@@ -417,6 +430,15 @@ async fn get_vendor(
             .unwrap_or_default(),
         enabled: item
             .get("enabled")
+            .and_then(|v| v.as_bool().ok())
+            .copied()
+            .unwrap_or(false),
+        max_receipt_age_hours: item
+            .get("max_receipt_age_hours")
+            .and_then(|v| v.as_n().ok())
+            .and_then(|n| n.parse().ok()),
+        receipt_age_until_end_of_day: item
+            .get("receipt_age_until_end_of_day")
             .and_then(|v| v.as_bool().ok())
             .copied()
             .unwrap_or(false),
@@ -542,35 +564,56 @@ async fn set_max_age(
     table: &str,
     args: &[String],
 ) -> Result<(), String> {
-    let vendor_id = flag(args, "--id").ok_or("--id is required")?;
-    validate_vendor_id(&vendor_id).map_err(err)?;
-    if has_flag(args, "--clear") {
+    let update = parse_max_age_update(args).map_err(err)?;
+    let vendor_id = update.vendor_id;
+    if update.clear {
         dynamo
             .update_item()
             .table_name(table)
             .key("pk", AttributeValue::S(format!("VENDOR#{vendor_id}")))
             .key("sk", AttributeValue::S("META".into()))
-            .update_expression("REMOVE max_receipt_age_hours")
+            .update_expression("REMOVE max_receipt_age_hours, receipt_age_until_end_of_day")
             .send()
             .await
             .map_err(|_| "could not clear max receipt age".to_string())?;
         println!("max receipt age cleared for {vendor_id}");
         return Ok(());
     }
-    let hours = flag(args, "--hours").ok_or("--hours is required")?;
-    let hours: u32 = hours
-        .parse()
-        .map_err(|_| "max receipt age is invalid".to_string())?;
-    if hours == 0 || hours > 24 * 30 {
-        return Err("max receipt age is invalid".into());
+    let mut sets = Vec::new();
+    let mut removes = Vec::new();
+    if update.hours.is_some() {
+        sets.push("max_receipt_age_hours = :h");
     }
-    dynamo
+    match update.until_end_of_day {
+        Some(true) => sets.push("receipt_age_until_end_of_day = :e"),
+        Some(false) => removes.push("receipt_age_until_end_of_day"),
+        None => {}
+    }
+    let mut expression = String::new();
+    if !sets.is_empty() {
+        expression.push_str("SET ");
+        expression.push_str(&sets.join(", "));
+    }
+    if !removes.is_empty() {
+        if !expression.is_empty() {
+            expression.push(' ');
+        }
+        expression.push_str("REMOVE ");
+        expression.push_str(&removes.join(", "));
+    }
+    let mut request = dynamo
         .update_item()
         .table_name(table)
         .key("pk", AttributeValue::S(format!("VENDOR#{vendor_id}")))
         .key("sk", AttributeValue::S("META".into()))
-        .update_expression("SET max_receipt_age_hours = :h")
-        .expression_attribute_values(":h", AttributeValue::N(hours.to_string()))
+        .update_expression(expression);
+    if let Some(hours) = update.hours {
+        request = request.expression_attribute_values(":h", AttributeValue::N(hours.to_string()));
+    }
+    if update.until_end_of_day == Some(true) {
+        request = request.expression_attribute_values(":e", AttributeValue::Bool(true));
+    }
+    request
         .send()
         .await
         .map_err(|_| "could not set max receipt age".to_string())?;

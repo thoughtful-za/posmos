@@ -92,7 +92,7 @@ where
 
         match (req.method.as_str(), path.as_str()) {
             ("GET", "/v1/config") => self.get_config().await,
-            ("POST", "/v1/scans") => self.post_scan(&req.body, &client).await,
+            ("POST", "/v1/scans") => self.post_scan(&req.body, &client, req.now_unix).await,
             ("POST", "/v1/faults") => self.post_fault(&req.body, &client).await,
             _ => json_error(404, "not_found"),
         }
@@ -158,7 +158,7 @@ where
         }
     }
 
-    async fn post_scan(&self, body: &[u8], client: &ClientRecord) -> ApiResponse {
+    async fn post_scan(&self, body: &[u8], client: &ClientRecord, now_unix: i64) -> ApiResponse {
         let raw = match std::str::from_utf8(body) {
             Ok(s) => s,
             Err(_) => return json_error(400, "malformed"),
@@ -223,7 +223,12 @@ where
         }
 
         let age_limit = access.max_receipt_age_hours(flags.max_receipt_age_hours);
-        let too_old = receipt_too_old(&receipt.date_time, age_limit);
+        let too_old = receipt_exceeds_max_age(
+            &receipt.date_time,
+            age_limit,
+            access.receipt_age_until_end_of_day(),
+            now_unix,
+        );
 
         if let Ok(existing) = self.scans.get_by_dedup(&receipt.dedup_key).await {
             return self
@@ -1100,6 +1105,13 @@ impl TerminalAccess {
             .and_then(|g| g.max_receipt_age_hours)
             .unwrap_or(global)
     }
+
+    fn receipt_age_until_end_of_day(&self) -> bool {
+        self.vendor
+            .as_ref()
+            .map(|vendor| vendor.receipt_age_until_end_of_day)
+            .unwrap_or(false)
+    }
 }
 
 pub fn receipt_too_old(date_time: &str, max_age_hours: u32) -> bool {
@@ -1113,6 +1125,42 @@ pub fn receipt_too_old(date_time: &str, max_age_hours: u32) -> bool {
         }
         Err(_) => true,
     }
+}
+
+pub fn receipt_exceeds_max_age(
+    date_time: &str,
+    max_age_hours: u32,
+    until_end_of_day: bool,
+    now_unix: i64,
+) -> bool {
+    let Ok(dt) = NaiveDateTime::parse_from_str(date_time, "%Y-%m-%dT%H:%M:%S") else {
+        return true;
+    };
+    let Some(now) = sast_naive(now_unix) else {
+        return true;
+    };
+    let age = now - dt;
+    if age.num_hours() < -2 {
+        return true;
+    }
+    if !until_end_of_day {
+        return age.num_hours() > i64::from(max_age_hours);
+    }
+    let Some(delta) = chrono::TimeDelta::try_hours(i64::from(max_age_hours)) else {
+        return true;
+    };
+    let Some(limit) = dt.checked_add_signed(delta) else {
+        return true;
+    };
+    let Some(expiry) = limit.date().and_hms_opt(23, 59, 59) else {
+        return true;
+    };
+    now > expiry
+}
+
+fn sast_naive(now_unix: i64) -> Option<NaiveDateTime> {
+    let offset = FixedOffset::east_opt(SAST_OFFSET_SECS)?;
+    Some(offset.timestamp_opt(now_unix, 0).single()?.naive_local())
 }
 
 pub fn normalize_issued_uuid(raw: &str) -> Option<String> {
@@ -1213,4 +1261,94 @@ fn check_blocked(retry_after: u64) -> ApiResponse {
     resp.headers
         .push(("retry-after".into(), retry_after.max(1).to_string()));
     resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    fn sast_unix(date_time: &str) -> i64 {
+        let naive = NaiveDateTime::parse_from_str(date_time, "%Y-%m-%dT%H:%M:%S").unwrap();
+        let offset = FixedOffset::east_opt(SAST_OFFSET_SECS).unwrap();
+        offset.from_local_datetime(&naive).unwrap().timestamp()
+    }
+
+    fn too_old(receipt: &str, hours: u32, until_end_of_day: bool, now: &str) -> bool {
+        receipt_exceeds_max_age(receipt, hours, until_end_of_day, sast_unix(now))
+    }
+
+    #[test]
+    fn end_of_day_keeps_monday_receipts_through_thursday_midnight() {
+        for receipt in [
+            "2026-11-02T00:00:00",
+            "2026-11-02T09:00:00",
+            "2026-11-02T23:55:00",
+        ] {
+            assert!(
+                !too_old(receipt, 72, true, "2026-11-05T23:59:59"),
+                "{receipt} should remain valid at Thursday 23:59:59 SAST"
+            );
+            assert!(
+                too_old(receipt, 72, true, "2026-11-06T00:00:00"),
+                "{receipt} should be rejected at Friday 00:00:00 SAST"
+            );
+        }
+    }
+
+    #[test]
+    fn end_of_day_still_rejects_receipts_more_than_two_hours_ahead() {
+        assert!(too_old(
+            "2026-11-02T15:00:01",
+            72,
+            true,
+            "2026-11-02T12:00:00"
+        ));
+        assert!(!too_old(
+            "2026-11-02T13:30:00",
+            72,
+            true,
+            "2026-11-02T12:00:00"
+        ));
+    }
+
+    #[test]
+    fn flat_hour_window_is_unchanged_without_end_of_day() {
+        assert!(!too_old(
+            "2026-11-02T00:00:00",
+            72,
+            false,
+            "2026-11-05T00:30:00"
+        ));
+        assert!(too_old(
+            "2026-11-02T00:00:00",
+            72,
+            false,
+            "2026-11-05T01:00:00"
+        ));
+        assert!(!too_old(
+            "2026-11-02T09:00:00",
+            72,
+            false,
+            "2026-11-05T09:30:00"
+        ));
+        assert!(too_old(
+            "2026-11-02T09:00:00",
+            72,
+            false,
+            "2026-11-05T10:00:00"
+        ));
+        assert!(too_old(
+            "2026-11-02T09:00:00",
+            72,
+            false,
+            "2026-11-05T23:59:59"
+        ));
+        assert!(!too_old(
+            "2026-11-02T09:00:00",
+            72,
+            true,
+            "2026-11-05T23:59:59"
+        ));
+    }
 }

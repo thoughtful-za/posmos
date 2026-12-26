@@ -234,6 +234,8 @@ fn vendor_from_item(vendor_id: &str, item: &HashMap<String, AttributeValue>) -> 
         display_name: str_attr(item, "display_name").unwrap_or_default(),
         enabled: bool_attr(item, "enabled").unwrap_or(false),
         max_receipt_age_hours: num_attr(item, "max_receipt_age_hours").map(|n| n as u32),
+        receipt_age_until_end_of_day: bool_attr(item, "receipt_age_until_end_of_day")
+            .unwrap_or(false),
         callback_url: str_attr(item, "callback_url").filter(|s| !s.is_empty()),
         callback_secret: str_attr(item, "callback_secret").filter(|s| !s.is_empty()),
         callback_statuses: string_list_attr(item, "callback_statuses")
@@ -1930,5 +1932,45 @@ fn classify_transact_error(
                 StoreError::Retryable
             }
             _ => StoreError::Backend,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn vendor_item(until_end_of_day: Option<bool>) -> HashMap<String, AttributeValue> {
+        let mut item = HashMap::new();
+        item.insert(
+            "display_name".into(),
+            AttributeValue::S("Demo Vendor A".into()),
+        );
+        item.insert("enabled".into(), AttributeValue::Bool(true));
+        item.insert(
+            "max_receipt_age_hours".into(),
+            AttributeValue::N("72".into()),
+        );
+        if let Some(flag) = until_end_of_day {
+            item.insert(
+                "receipt_age_until_end_of_day".into(),
+                AttributeValue::Bool(flag),
+            );
+        }
+        item
+    }
+
+    #[test]
+    fn vendor_item_without_end_of_day_attribute_defaults_to_false() {
+        let vendor = vendor_from_item("vendor-demo-a", &vendor_item(None));
+        assert_eq!(vendor.max_receipt_age_hours, Some(72));
+        assert!(!vendor.receipt_age_until_end_of_day);
+    }
+
+    #[test]
+    fn vendor_item_round_trips_end_of_day_flag() {
+        let enabled = vendor_from_item("vendor-demo-a", &vendor_item(Some(true)));
+        assert!(enabled.receipt_age_until_end_of_day);
+        let disabled = vendor_from_item("vendor-demo-a", &vendor_item(Some(false)));
+        assert!(!disabled.receipt_age_until_end_of_day);
     }
 }
