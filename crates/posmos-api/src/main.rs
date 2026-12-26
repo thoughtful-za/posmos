@@ -108,8 +108,14 @@ where
 
     let mut builder = Response::builder()
         .status(api_resp.status)
-        .header("content-type", "application/json")
-        .header("cache-control", "no-store");
+        .header("content-type", "application/json");
+    if !api_resp
+        .headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("cache-control"))
+    {
+        builder = builder.header("cache-control", "no-store");
+    }
     if api_resp.status == 401 {
         builder = builder.header("www-authenticate", "Bearer");
     }

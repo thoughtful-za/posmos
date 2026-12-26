@@ -27,6 +27,66 @@ pub fn parse_client_ip(raw: &str) -> Option<IpAddr> {
     raw.parse().ok()
 }
 
+/// Parse CloudFront-Viewer-Address: `<ipv4>:<port>`, `<ipv6>:<port>`,
+/// `[<ipv6>]:<port>`, or a bare IP. Invalid values return `None`.
+pub fn parse_cloudfront_viewer_address(raw: &str) -> Option<IpAddr> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if let Some(rest) = raw.strip_prefix('[') {
+        let (ip, after) = rest.split_once(']')?;
+        if after.is_empty() {
+            return ip.parse().ok();
+        }
+        let port = after.strip_prefix(':')?;
+        parse_port(port)?;
+        return ip.parse().ok();
+    }
+    // Strip a trailing port before parsing the whole value. An unbracketed
+    // IPv6 address with a port is itself a valid IPv6 literal if parsed whole.
+    if let Some((host, port)) = raw.rsplit_once(':') {
+        if parse_port(port).is_some() {
+            if let Ok(ip) = host.parse::<IpAddr>() {
+                return Some(ip);
+            }
+        }
+    }
+    raw.parse().ok()
+}
+
+fn parse_port(raw: &str) -> Option<u16> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    raw.parse().ok()
+}
+
+fn header_value<'a>(
+    headers: &'a std::collections::HashMap<String, String>,
+    name: &str,
+) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.as_str())
+}
+
+/// Client IP for `/check` blocking and allow lists.
+/// Prefer a valid `CloudFront-Viewer-Address`. Otherwise use API Gateway
+/// `sourceIp`. `X-Forwarded-For` is ignored because it can be forged.
+pub fn check_client_ip(
+    headers: &std::collections::HashMap<String, String>,
+    source_ip: Option<&str>,
+) -> Option<IpAddr> {
+    if let Some(raw) = header_value(headers, "cloudfront-viewer-address") {
+        if let Some(ip) = parse_cloudfront_viewer_address(raw) {
+            return Some(ip);
+        }
+    }
+    source_ip.and_then(parse_client_ip)
+}
+
 pub fn keyed_client_hash(secret: &str, ip: IpAddr) -> String {
     let mut mac =
         HmacSha256::new_from_slice(secret.as_bytes()).expect("HMAC accepts any key length");
@@ -116,5 +176,57 @@ mod tests {
         assert!(!is_public_ip("::1".parse().unwrap()));
         assert!(!is_public_ip("fe80::1".parse().unwrap()));
         assert!(is_public_ip("1.1.1.1".parse().unwrap()));
+    }
+
+    #[test]
+    fn cloudfront_viewer_address_parses_ipv4_and_ipv6() {
+        assert_eq!(
+            parse_cloudfront_viewer_address("203.0.113.10:46532"),
+            Some("203.0.113.10".parse().unwrap())
+        );
+        assert_eq!(
+            parse_cloudfront_viewer_address("2001:db8:abcd:12::1:46532"),
+            Some("2001:db8:abcd:12::1".parse().unwrap())
+        );
+        assert_eq!(
+            parse_cloudfront_viewer_address("[2001:db8:abcd:12::1]:46532"),
+            Some("2001:db8:abcd:12::1".parse().unwrap())
+        );
+        assert_eq!(
+            parse_cloudfront_viewer_address("203.0.113.10"),
+            Some("203.0.113.10".parse().unwrap())
+        );
+        assert_eq!(
+            parse_cloudfront_viewer_address("2001:db8:abcd:12::1"),
+            Some("2001:db8:abcd:12::1".parse().unwrap())
+        );
+        assert!(parse_cloudfront_viewer_address("").is_none());
+        assert!(parse_cloudfront_viewer_address("not-an-ip:80").is_none());
+        assert!(parse_cloudfront_viewer_address("203.0.113.10:").is_none());
+        assert!(parse_cloudfront_viewer_address("[2001:db8::1").is_none());
+        assert!(parse_cloudfront_viewer_address("203.0.113.10:99999").is_none());
+    }
+
+    #[test]
+    fn check_client_ip_prefers_cloudfront_viewer_address() {
+        let mut headers = std::collections::HashMap::new();
+        headers.insert(
+            "CloudFront-Viewer-Address".into(),
+            "203.0.113.10:46532".into(),
+        );
+        headers.insert("x-forwarded-for".into(), "198.51.100.20".into());
+        assert_eq!(
+            check_client_ip(&headers, Some("198.51.100.10")),
+            Some("203.0.113.10".parse().unwrap())
+        );
+        headers.insert("cloudfront-viewer-address".into(), "not-an-ip".into());
+        assert_eq!(
+            check_client_ip(&headers, Some("198.51.100.10")),
+            Some("198.51.100.10".parse().unwrap())
+        );
+        assert_eq!(
+            check_client_ip(&std::collections::HashMap::new(), Some("198.51.100.10")),
+            Some("198.51.100.10".parse().unwrap())
+        );
     }
 }

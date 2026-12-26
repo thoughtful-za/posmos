@@ -334,6 +334,16 @@ the terminal and vendor records. Status is `loaded`, `confirmed`, or
 `settled_amount_cents` and `duplicate_of` are never returned here. Card
 digits, RRN, auth code, UTI, and video keys are never returned here.
 
+Successful `/check` responses set `Cache-Control`. A `loaded` payment uses
+`public, max-age=60`. A `confirmed` or `failed` payment uses
+`public, max-age=3600`. `404`, `429`, and other `/check` errors use
+`Cache-Control: no-store`. Other API endpoints also use `no-store`.
+
+When CloudFront sits in front of `/check/*`, client IP for 404 blocking and
+allow lists comes from `CloudFront-Viewer-Address` (`<ipv4>:<port>`,
+`<ipv6>:<port>`, or `[<ipv6>]:<port>`). If that header is missing or invalid,
+the API uses API Gateway `sourceIp`. `X-Forwarded-For` is ignored.
+
 If the miss counter store is unavailable, `/check` returns 503 and does not
 skip the block. Scanning is unaffected.
 
@@ -411,6 +421,9 @@ Every `/v1/*` call except `/v1/health` requires:
 4. Add GSI `internal_id-index`, `terminal_rrn-index`, `receipt_day-index` and
    `uti-index` on `SCANS_TABLE`.
 5. Add API Gateway route `GET /check/{payment_id}` with no authorizer.
+   CloudFront may sit in front of `/check/*`. Forward
+   `CloudFront-Viewer-Address` so 404 blocking and allow lists see the
+   viewer IP.
 6. Grant the API Lambda read/write on the new tables and query on the new
    indexes.
 7. Grant the callback worker read/write on scans, deliveries, and vendors,

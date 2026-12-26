@@ -466,6 +466,14 @@ fn check_req(path: &str, ip: &str) -> ApiRequest {
     }
 }
 
+fn cache_control(resp: &posmos_api::handler::ApiResponse) -> &str {
+    resp.headers
+        .iter()
+        .find(|(name, _)| name == "cache-control")
+        .map(|(_, value)| value.as_str())
+        .expect("cache-control")
+}
+
 #[tokio::test]
 async fn check_returns_allow_listed_fields_only() {
     let (_b, api) = state();
@@ -496,6 +504,7 @@ async fn check_returns_allow_listed_fields_only() {
         ]
     );
     assert_eq!(v["status"], "loaded");
+    assert_eq!(cache_control(&resp), "public, max-age=60");
     assert_eq!(v["amount"], "125.50");
     assert_eq!(v["vendor"], "Demo Vendor A");
     assert!(v.get("terminal_user").is_none());
@@ -1601,4 +1610,183 @@ async fn check_returns_null_vendor_when_scan_has_no_vendor() {
     let v: Value = serde_json::from_slice(&resp.body).unwrap();
     assert!(v["vendor"].is_null());
     assert!(v.get("terminal_user").is_none());
+}
+
+#[tokio::test]
+async fn check_cache_control_depends_on_status_and_errors() {
+    let (backend, api) = state();
+    let scan = api.handle(signed("POST", "/v1/scans", &scan_body())).await;
+    let created: Value = serde_json::from_slice(&scan.body).unwrap();
+    let id = created["payment_id"].as_str().unwrap().to_string();
+    let loaded = api
+        .handle(check_req(&format!("/check/{id}"), "203.0.113.10"))
+        .await;
+    assert_eq!(loaded.status, 200);
+    assert_eq!(cache_control(&loaded), "public, max-age=60");
+
+    let mut confirmed = loaded_legacy_scan("bbbbbbbb-bbbb-4ccc-8ddd-eeeeeeeeeeee");
+    confirmed.check_status = posmos_api::models::CheckStatus::Confirmed;
+    confirmed.confirmed_at = Some("2026-12-21T00:01:02Z".into());
+    backend.insert_legacy_scan(confirmed);
+    let confirmed_resp = api
+        .handle(check_req(
+            "/check/bbbbbbbb-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+            "203.0.113.11",
+        ))
+        .await;
+    assert_eq!(confirmed_resp.status, 200);
+    assert_eq!(cache_control(&confirmed_resp), "public, max-age=3600");
+
+    let mut failed = loaded_legacy_scan("cccccccc-bbbb-4ccc-8ddd-eeeeeeeeeeee");
+    failed.check_status = posmos_api::models::CheckStatus::Failed;
+    failed.failure_reason = Some("not_in_settlement".into());
+    backend.insert_legacy_scan(failed);
+    let failed_resp = api
+        .handle(check_req(
+            "/check/cccccccc-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+            "203.0.113.12",
+        ))
+        .await;
+    assert_eq!(failed_resp.status, 200);
+    assert_eq!(cache_control(&failed_resp), "public, max-age=3600");
+
+    let missing = api
+        .handle(check_req("/check/not-a-uuid", "198.51.100.60"))
+        .await;
+    assert_eq!(missing.status, 404);
+    assert_eq!(cache_control(&missing), "no-store");
+
+    for _ in 0..10 {
+        let miss = api
+            .handle(check_req("/check/not-a-uuid", "198.51.100.61"))
+            .await;
+        assert_eq!(miss.status, 404);
+        assert_eq!(cache_control(&miss), "no-store");
+    }
+    let blocked = api
+        .handle(check_req(&format!("/check/{id}"), "198.51.100.61"))
+        .await;
+    assert_eq!(blocked.status, 429);
+    assert_eq!(cache_control(&blocked), "no-store");
+
+    let scan_resp = api.handle(signed("POST", "/v1/scans", &scan_body())).await;
+    assert!(scan_resp
+        .headers
+        .iter()
+        .all(|(name, _)| name != "cache-control"));
+}
+
+fn check_req_cloudfront(path: &str, source_ip: &str, viewer: &str) -> ApiRequest {
+    let mut req = check_req(path, source_ip);
+    req.headers
+        .insert("cloudfront-viewer-address".into(), viewer.into());
+    req
+}
+
+#[tokio::test]
+async fn check_cloudfront_viewer_address_keys_ipv4_404_blocking() {
+    let (_b, api) = state();
+    let edge = "198.51.100.10";
+    for i in 0..10 {
+        let resp = api
+            .handle(check_req_cloudfront(
+                "/check/not-a-uuid",
+                edge,
+                "203.0.113.10:46532",
+            ))
+            .await;
+        assert_eq!(resp.status, 404, "miss {i}");
+    }
+    let blocked = api
+        .handle(check_req_cloudfront(
+            "/check/not-a-uuid",
+            edge,
+            "203.0.113.10:46532",
+        ))
+        .await;
+    assert_eq!(blocked.status, 429);
+    let other_viewer = api
+        .handle(check_req_cloudfront(
+            "/check/not-a-uuid",
+            edge,
+            "203.0.113.20:46532",
+        ))
+        .await;
+    assert_eq!(other_viewer.status, 404);
+}
+
+#[tokio::test]
+async fn check_cloudfront_viewer_address_keys_ipv6_404_blocking() {
+    let (_b, api) = state();
+    let edge = "198.51.100.10";
+    for i in 0..10 {
+        let resp = api
+            .handle(check_req_cloudfront(
+                "/check/not-a-uuid",
+                edge,
+                "[2001:db8:abcd:12::1]:46532",
+            ))
+            .await;
+        assert_eq!(resp.status, 404, "miss {i}");
+    }
+    let blocked = api
+        .handle(check_req_cloudfront(
+            "/check/not-a-uuid",
+            edge,
+            "2001:db8:abcd:12::1:46532",
+        ))
+        .await;
+    assert_eq!(blocked.status, 429);
+    let other_viewer = api
+        .handle(check_req_cloudfront(
+            "/check/not-a-uuid",
+            edge,
+            "[2001:db8:abcd:13::1]:46532",
+        ))
+        .await;
+    assert_eq!(other_viewer.status, 404);
+}
+
+fn allow_list_snapshot(cidrs: &[&str]) -> posmos_api::models::AllowListSnapshot {
+    posmos_api::models::AllowListSnapshot {
+        compiled_cidrs: cidrs.iter().map(|cidr| (*cidr).to_string()).collect(),
+        lists: Vec::new(),
+        hosts: Vec::new(),
+        updated_at: 1_800_000_000,
+        usable: true,
+    }
+}
+
+#[tokio::test]
+async fn check_cloudfront_viewer_address_honours_allow_list() {
+    let (backend, api) = state();
+    *backend.allow_list.lock().unwrap() =
+        allow_list_snapshot(&["203.0.113.10/32", "2001:db8::10/128"]);
+    let edge = "198.51.100.10";
+    for _ in 0..11 {
+        let ipv4 = api
+            .handle(check_req_cloudfront(
+                "/check/not-a-uuid",
+                edge,
+                "203.0.113.10:46532",
+            ))
+            .await;
+        assert_eq!(ipv4.status, 404);
+        let ipv6 = api
+            .handle(check_req_cloudfront(
+                "/check/not-a-uuid",
+                edge,
+                "[2001:db8::10]:46532",
+            ))
+            .await;
+        assert_eq!(ipv6.status, 404);
+    }
+    let blocked_edge = api.handle(check_req("/check/not-a-uuid", edge)).await;
+    assert_eq!(blocked_edge.status, 404);
+    for _ in 0..9 {
+        let miss = api.handle(check_req("/check/not-a-uuid", edge)).await;
+        assert_eq!(miss.status, 404);
+    }
+    let blocked = api.handle(check_req("/check/not-a-uuid", edge)).await;
+    assert_eq!(blocked.status, 429);
 }

@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use crate::allowlist::{ip_allowed, snapshot_fresh};
 use crate::auth::{verify_client_request, AuthFailure};
-use crate::ip::{keyed_client_hash, parse_client_ip};
+use crate::ip::{check_client_ip, keyed_client_hash};
 use crate::models::{
     amount_from_cents, public_vendor_label, summarise_delivery, CallbackMessage, CheckResponse,
     CheckStatus, ClientConfigResponse, ClientMode, ClientRecord, DeliveryRecord, DeliveryState,
@@ -44,7 +44,8 @@ pub struct ApiRequest {
     pub headers: HashMap<String, String>,
     pub body: Vec<u8>,
     pub now_unix: i64,
-    /// Taken from API Gateway request context, never from X-Forwarded-For.
+    /// API Gateway `sourceIp`. `/check` prefers `CloudFront-Viewer-Address`
+    /// when that header parses, and never trusts `X-Forwarded-For`.
     pub source_ip: Option<String>,
 }
 
@@ -920,7 +921,7 @@ where
             return check_unavailable();
         }
 
-        let client_ip = req.source_ip.as_deref().and_then(parse_client_ip);
+        let client_ip = check_client_ip(&req.headers, req.source_ip.as_deref());
         let allowlisted = match (client_ip, self.config.allow_list_snapshot().await) {
             (Some(ip), Ok(snapshot))
                 if snapshot_fresh(&snapshot, req.now_unix, flags.allow_list_max_age_secs) =>
@@ -1263,35 +1264,42 @@ fn rejected(reason: Option<&str>) -> ApiResponse {
     json(200, &ScanResponse::rejected(reason))
 }
 
-fn check_headers() -> Vec<(String, String)> {
+fn check_headers(cache_control: &str) -> Vec<(String, String)> {
     vec![
-        ("cache-control".into(), "no-store".into()),
+        ("cache-control".into(), cache_control.into()),
         ("x-robots-tag".into(), "noindex".into()),
         ("x-content-type-options".into(), "nosniff".into()),
     ]
 }
 
+fn check_cache_control(status: &str) -> &'static str {
+    match status {
+        "confirmed" | "failed" => "public, max-age=3600",
+        _ => "public, max-age=60",
+    }
+}
+
 fn check_ok(value: &CheckResponse) -> ApiResponse {
     let mut resp = json(200, value);
-    resp.headers = check_headers();
+    resp.headers = check_headers(check_cache_control(&value.status));
     resp
 }
 
 fn check_not_found() -> ApiResponse {
     let mut resp = json_error(404, "not_found");
-    resp.headers = check_headers();
+    resp.headers = check_headers("no-store");
     resp
 }
 
 fn check_unavailable() -> ApiResponse {
     let mut resp = json_error(503, "unavailable");
-    resp.headers = check_headers();
+    resp.headers = check_headers("no-store");
     resp
 }
 
 fn check_blocked(retry_after: u64) -> ApiResponse {
     let mut resp = json_error(429, "rate_limited");
-    resp.headers = check_headers();
+    resp.headers = check_headers("no-store");
     resp.headers
         .push(("retry-after".into(), retry_after.max(1).to_string()));
     resp

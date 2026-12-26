@@ -162,7 +162,7 @@ only.
 | `GET` | `/v1/config` | Client-safe flags only |
 | `POST` | `/v1/scans` | Validate, idempotent write, optional video PUT URL |
 | `POST` | `/v1/faults` | Enabled only when `fault_report_enabled` is true |
-| `GET` | `/check/{payment_id}` | Public payment status. No login. Returns `vendor` (`display_name`, or `vendor_id` if the name is empty) and `terminal_user` when set. |
+| `GET` | `/check/{payment_id}` | Public payment status. No login. Returns `vendor` (`display_name`, or `vendor_id` if the name is empty) and `terminal_user` when set. `loaded` responses use `Cache-Control: public, max-age=60`; `confirmed` and `failed` use `public, max-age=3600`. |
 
 `POST /v1/scans` returns JSON with:
 
