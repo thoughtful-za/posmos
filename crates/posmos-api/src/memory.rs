@@ -47,6 +47,7 @@ impl MemoryBackend {
                 enabled: true,
                 vendor_id: Some("vendor-demo-a".to_string()),
                 currency: "XXX".to_string(),
+                terminal_user: None,
             },
         );
         let mut vendors = HashMap::new();

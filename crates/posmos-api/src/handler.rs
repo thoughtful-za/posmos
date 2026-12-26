@@ -9,11 +9,11 @@ use uuid::Uuid;
 
 use crate::allowlist::{ip_allowed, snapshot_fresh};
 use crate::auth::{verify_client_request, AuthFailure};
-use crate::ip::{keyed_client_hash, parse_client_ip};
+use crate::ip::{check_client_ip, keyed_client_hash};
 use crate::models::{
-    amount_from_cents, summarise_delivery, CallbackMessage, CheckResponse, CheckStatus,
-    ClientConfigResponse, ClientMode, ClientRecord, DeliveryRecord, DeliveryState, ErrorBody,
-    FaultRequest, FaultResponse, ScanOutcome, ScanRequest, ScanResponse, TerminalRecord,
+    amount_from_cents, public_vendor_label, summarise_delivery, CallbackMessage, CheckResponse,
+    CheckStatus, ClientConfigResponse, ClientMode, ClientRecord, DeliveryRecord, DeliveryState,
+    ErrorBody, FaultRequest, FaultResponse, ScanOutcome, ScanRequest, ScanResponse, TerminalRecord,
     VendorRecord, MAX_BODY_BYTES, PHOTO_CONTENT_TYPE, VIDEO_CONTENT_TYPE,
 };
 use crate::sanitize::{looks_like_terminal_id, reject_if_pan_present};
@@ -36,6 +36,9 @@ pub struct ApiState<C, S, F, M, Q, D, L, T, A> {
     pub limits: Arc<L>,
     pub settlements: Arc<T>,
     pub atomic: Arc<A>,
+    /// Optional CloudFront origin-verify secret. Blank or unset disables
+    /// trusting `CloudFront-Viewer-Address`.
+    pub origin_verify_secret: Option<String>,
 }
 
 pub struct ApiRequest {
@@ -44,7 +47,8 @@ pub struct ApiRequest {
     pub headers: HashMap<String, String>,
     pub body: Vec<u8>,
     pub now_unix: i64,
-    /// Taken from API Gateway request context, never from X-Forwarded-For.
+    /// API Gateway `sourceIp`. `/check` uses `CloudFront-Viewer-Address` only
+    /// after origin verify succeeds, and never trusts `X-Forwarded-For`.
     pub source_ip: Option<String>,
 }
 
@@ -315,6 +319,7 @@ where
                 CheckStatus::Loaded
             },
             vendor_id: access.vendor_id.clone(),
+            terminal_user: access.terminal_user.clone(),
             confirmed_at: None,
             callbacks_eligible: !too_old && !access.methods.is_empty(),
             failure_reason: None,
@@ -398,6 +403,7 @@ where
             promoted.check_status = CheckStatus::Loaded;
             promoted.outcome = ScanOutcome::Done;
             promoted.vendor_id = access.vendor_id.clone();
+            promoted.terminal_user = access.terminal_user.clone();
             promoted.currency = access.currency.clone();
             promoted.callbacks_eligible = !access.methods.is_empty();
             match self.scans.promote_rejected(promoted).await {
@@ -484,6 +490,7 @@ where
                     currency: terminal.currency,
                     terminal_known: true,
                     vendor_id: terminal.vendor_id,
+                    terminal_user: terminal.terminal_user,
                     vendor,
                     methods,
                 })
@@ -502,6 +509,7 @@ where
                     currency: UNKNOWN_TERMINAL_CURRENCY.to_string(),
                     terminal_known: false,
                     vendor_id: None,
+                    terminal_user: None,
                     vendor: None,
                     methods: Vec::new(),
                 })
@@ -595,6 +603,7 @@ where
             terminal_known: true,
             check_status: CheckStatus::Loaded,
             vendor_id: None,
+            terminal_user: None,
             confirmed_at: None,
             callbacks_eligible: false,
             failure_reason: None,
@@ -631,6 +640,31 @@ where
             Ok(vendor) => vendor.enabled,
             Err(_) => false,
         }
+    }
+
+    async fn resolve_check_vendor_fields(
+        &self,
+        scan: &crate::models::ScanRecord,
+    ) -> (Option<String>, Option<String>) {
+        let terminal = self.config.terminal(&scan.terminal_id).await.ok();
+        let terminal_user = scan.terminal_user.clone().or_else(|| {
+            terminal
+                .as_ref()
+                .and_then(|record| record.terminal_user.clone())
+        });
+        let vendor_id = scan.vendor_id.clone().or_else(|| {
+            terminal
+                .as_ref()
+                .and_then(|record| record.vendor_id.clone())
+        });
+        let vendor = match vendor_id {
+            Some(vendor_id) => match self.config.vendor(&vendor_id).await {
+                Ok(record) => Some(public_vendor_label(&record.display_name, &vendor_id)),
+                Err(_) => Some(vendor_id),
+            },
+            None => None,
+        };
+        (vendor, terminal_user)
     }
 
     async fn load_vendor_methods(
@@ -890,7 +924,11 @@ where
             return check_unavailable();
         }
 
-        let client_ip = req.source_ip.as_deref().and_then(parse_client_ip);
+        let client_ip = check_client_ip(
+            &req.headers,
+            req.source_ip.as_deref(),
+            self.origin_verify_secret.as_deref(),
+        );
         let allowlisted = match (client_ip, self.config.allow_list_snapshot().await) {
             (Some(ip), Ok(snapshot))
                 if snapshot_fresh(&snapshot, req.now_unix, flags.allow_list_max_age_secs) =>
@@ -952,12 +990,15 @@ where
                     }
                     Err(_) => return check_unavailable(),
                 };
+                let (vendor, terminal_user) = self.resolve_check_vendor_fields(&scan).await;
                 check_ok(&CheckResponse {
                     payment_id: scan.internal_id.clone(),
                     status: scan.public_status().to_string(),
                     amount: amount_from_cents(scan.amount_cents),
                     currency: scan.currency,
                     terminal_id: scan.terminal_id,
+                    vendor,
+                    terminal_user,
                     paid_at: match crate::models::paid_at_from_receipt(&scan.date_time) {
                         Some(paid_at) => paid_at,
                         None => {
@@ -1094,6 +1135,7 @@ struct TerminalAccess {
     currency: String,
     terminal_known: bool,
     vendor_id: Option<String>,
+    terminal_user: Option<String>,
     vendor: Option<VendorRecord>,
     methods: Vec<crate::models::DeliveryMethod>,
 }
@@ -1229,35 +1271,42 @@ fn rejected(reason: Option<&str>) -> ApiResponse {
     json(200, &ScanResponse::rejected(reason))
 }
 
-fn check_headers() -> Vec<(String, String)> {
+fn check_headers(cache_control: &str) -> Vec<(String, String)> {
     vec![
-        ("cache-control".into(), "no-store".into()),
+        ("cache-control".into(), cache_control.into()),
         ("x-robots-tag".into(), "noindex".into()),
         ("x-content-type-options".into(), "nosniff".into()),
     ]
 }
 
+fn check_cache_control(status: &str) -> &'static str {
+    match status {
+        "confirmed" | "failed" => "public, max-age=3600",
+        _ => "public, max-age=60",
+    }
+}
+
 fn check_ok(value: &CheckResponse) -> ApiResponse {
     let mut resp = json(200, value);
-    resp.headers = check_headers();
+    resp.headers = check_headers(check_cache_control(&value.status));
     resp
 }
 
 fn check_not_found() -> ApiResponse {
     let mut resp = json_error(404, "not_found");
-    resp.headers = check_headers();
+    resp.headers = check_headers("no-store");
     resp
 }
 
 fn check_unavailable() -> ApiResponse {
     let mut resp = json_error(503, "unavailable");
-    resp.headers = check_headers();
+    resp.headers = check_headers("no-store");
     resp
 }
 
 fn check_blocked(retry_after: u64) -> ApiResponse {
     let mut resp = json_error(429, "rate_limited");
-    resp.headers = check_headers();
+    resp.headers = check_headers("no-store");
     resp.headers
         .push(("retry-after".into(), retry_after.max(1).to_string()));
     resp

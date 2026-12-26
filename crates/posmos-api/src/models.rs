@@ -269,6 +269,9 @@ pub struct TerminalRecord {
     pub enabled: bool,
     pub vendor_id: Option<String>,
     pub currency: String,
+    /// Optional operator label for the person or till using this terminal.
+    /// Absent or empty DynamoDB attributes deserialize as `None`.
+    pub terminal_user: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -441,6 +444,9 @@ pub struct ScanRecord {
     pub terminal_known: bool,
     pub check_status: CheckStatus,
     pub vendor_id: Option<String>,
+    /// Copied from the terminal record when the scan is saved. Existing
+    /// scans without this attribute resolve it from the terminal on `/check`.
+    pub terminal_user: Option<String>,
     pub confirmed_at: Option<String>,
     /// False for scans saved before callbacks were introduced, and for
     /// save-only scans. Confirming those must not enqueue callbacks.
@@ -613,6 +619,11 @@ pub struct CheckResponse {
     pub amount: String,
     pub currency: String,
     pub terminal_id: String,
+    /// Vendor `display_name` when set, otherwise `vendor_id`. `null` when the
+    /// scan has no vendor.
+    pub vendor: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub terminal_user: Option<String>,
     pub paid_at: String,
     pub scanned_at: String,
     pub confirmed_at: Option<String>,
@@ -669,6 +680,23 @@ pub fn receipt_time_parseable(date_time: &str) -> bool {
     paid_at_from_receipt(date_time).is_some()
 }
 
+/// Trim whitespace and treat an empty value as absent.
+pub fn optional_trimmed(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+/// Public `/check` vendor label: non-empty `display_name`, otherwise `vendor_id`.
+pub fn public_vendor_label(display_name: &str, vendor_id: &str) -> String {
+    let trimmed = display_name.trim();
+    if trimmed.is_empty() {
+        vendor_id.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 pub fn amount_from_cents(cents: i64) -> String {
     let sign = if cents < 0 { "-" } else { "" };
     let abs = cents.unsigned_abs();
@@ -689,4 +717,34 @@ pub fn summarise_delivery(states: &[DeliveryState]) -> &'static str {
         return "pending";
     }
     "delivered"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn public_vendor_label_prefers_display_name() {
+        assert_eq!(
+            public_vendor_label("vendor-a.example.invalid", "vendor-demo-a"),
+            "vendor-a.example.invalid"
+        );
+        assert_eq!(
+            public_vendor_label("  Demo Vendor A  ", "vendor-demo-a"),
+            "Demo Vendor A"
+        );
+        assert_eq!(public_vendor_label("", "vendor-demo-a"), "vendor-demo-a");
+        assert_eq!(public_vendor_label("   ", "vendor-demo-a"), "vendor-demo-a");
+    }
+
+    #[test]
+    fn optional_trimmed_treats_blank_as_none() {
+        assert_eq!(optional_trimmed(None), None);
+        assert_eq!(optional_trimmed(Some("")), None);
+        assert_eq!(optional_trimmed(Some("  ")), None);
+        assert_eq!(
+            optional_trimmed(Some(" till-demo-1 ")).as_deref(),
+            Some("till-demo-1")
+        );
+    }
 }

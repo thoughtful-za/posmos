@@ -25,11 +25,38 @@ pub fn validate_vendor_id(id: &str) -> Result<(), AdminError> {
 }
 
 pub fn validate_display_name(name: &str) -> Result<(), AdminError> {
-    if name.trim().is_empty() || name.len() > 80 {
+    if name.trim().is_empty() || name.trim().len() > 80 {
         Err(AdminError::Invalid("display name is invalid".into()))
     } else {
         Ok(())
     }
+}
+
+/// Trim whitespace. Empty or whitespace-only values become `None`.
+pub fn normalize_terminal_user(raw: &str) -> Result<Option<String>, AdminError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.len() > 80 {
+        return Err(AdminError::Invalid("terminal user is invalid".into()));
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+pub fn format_terminal_show_line(
+    terminal_id: &str,
+    enabled: bool,
+    currency: &str,
+    terminal_user: Option<&str>,
+) -> String {
+    format!(
+        "terminal={} enabled={} currency={} terminal_user={}",
+        terminal_id,
+        enabled,
+        currency,
+        terminal_user.unwrap_or("(none)")
+    )
 }
 
 pub fn validate_terminal_id(id: &str) -> Result<(), AdminError> {
@@ -283,5 +310,36 @@ mod tests {
         ]))
         .is_err());
         assert!(parse_max_age_update(&args(&["--id", "vendor-demo-a"])).is_err());
+    }
+
+    #[test]
+    fn terminal_user_trims_and_treats_empty_as_none() {
+        assert_eq!(normalize_terminal_user("").unwrap(), None);
+        assert_eq!(normalize_terminal_user("   ").unwrap(), None);
+        assert_eq!(
+            normalize_terminal_user(" till-demo-1 ").unwrap().as_deref(),
+            Some("till-demo-1")
+        );
+        assert!(normalize_terminal_user(&"x".repeat(81)).is_err());
+    }
+
+    #[test]
+    fn display_name_trims_and_rejects_blank() {
+        assert!(validate_display_name("").is_err());
+        assert!(validate_display_name("   ").is_err());
+        assert!(validate_display_name(" Demo Vendor A ").is_ok());
+        assert!(validate_display_name("vendor-a.example.invalid").is_ok());
+    }
+
+    #[test]
+    fn terminal_show_line_includes_terminal_user() {
+        assert_eq!(
+            format_terminal_show_line("TERM-DEMO-001", true, "XXX", Some("till-demo-1")),
+            "terminal=TERM-DEMO-001 enabled=true currency=XXX terminal_user=till-demo-1"
+        );
+        assert_eq!(
+            format_terminal_show_line("TERM-DEMO-001", true, "XXX", None),
+            "terminal=TERM-DEMO-001 enabled=true currency=XXX terminal_user=(none)"
+        );
     }
 }

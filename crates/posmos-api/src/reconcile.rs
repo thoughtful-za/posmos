@@ -438,6 +438,7 @@ mod tests {
             terminal_known: true,
             check_status: CheckStatus::Loaded,
             vendor_id: Some("vendor-demo-a".into()),
+            terminal_user: None,
             confirmed_at: None,
             callbacks_eligible: true,
             failure_reason: None,

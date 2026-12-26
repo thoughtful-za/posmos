@@ -445,6 +445,7 @@ impl DynamoWorld {
             limits: self.limits.clone(),
             settlements: self.settlements.clone(),
             atomic: self.atomic.clone(),
+            origin_verify_secret: None,
         }
     }
 }
@@ -473,6 +474,7 @@ fn api_for_memory(
         limits: backend.clone(),
         settlements: backend.clone(),
         atomic: backend,
+        origin_verify_secret: None,
     }
 }
 

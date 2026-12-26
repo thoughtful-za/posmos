@@ -58,6 +58,7 @@ fn state() -> (
         limits: backend.clone(),
         settlements: backend.clone(),
         atomic: backend.clone(),
+        origin_verify_secret: None,
     };
     (backend, api)
 }
@@ -261,6 +262,7 @@ fn open_state() -> (
         limits: backend.clone(),
         settlements: backend.clone(),
         atomic: backend.clone(),
+        origin_verify_secret: None,
     };
     (backend, api)
 }
@@ -335,6 +337,7 @@ async fn disabled_terminal_rejected_even_when_flag_enabled() {
         limits: backend.clone(),
         settlements: backend.clone(),
         atomic: backend.clone(),
+        origin_verify_secret: None,
     };
     let body = scan_body();
     let resp = api.handle(signed("POST", "/v1/scans", &body)).await;
@@ -363,6 +366,7 @@ async fn known_terminal_without_webhook_is_stored_without_callback() {
         limits: backend.clone(),
         settlements: backend.clone(),
         atomic: backend.clone(),
+        origin_verify_secret: None,
     };
     let body = scan_body();
     let resp = api.handle(signed("POST", "/v1/scans", &body)).await;
@@ -466,6 +470,14 @@ fn check_req(path: &str, ip: &str) -> ApiRequest {
     }
 }
 
+fn cache_control(resp: &posmos_api::handler::ApiResponse) -> &str {
+    resp.headers
+        .iter()
+        .find(|(name, _)| name == "cache-control")
+        .map(|(_, value)| value.as_str())
+        .expect("cache-control")
+}
+
 #[tokio::test]
 async fn check_returns_allow_listed_fields_only() {
     let (_b, api) = state();
@@ -491,11 +503,15 @@ async fn check_returns_allow_listed_fields_only() {
             "payment_id",
             "scanned_at",
             "status",
-            "terminal_id"
+            "terminal_id",
+            "vendor"
         ]
     );
     assert_eq!(v["status"], "loaded");
+    assert_eq!(cache_control(&resp), "public, max-age=60");
     assert_eq!(v["amount"], "125.50");
+    assert_eq!(v["vendor"], "Demo Vendor A");
+    assert!(v.get("terminal_user").is_none());
     assert!(v.get("internal_id").is_none());
     assert!(v.get("rrn").is_none());
     assert!(v.get("settled_amount_cents").is_none());
@@ -641,6 +657,7 @@ async fn other_vendor_scan_omits_duplicate_of() {
             enabled: true,
             vendor_id: Some("vendor-demo-b".into()),
             currency: "XXX".into(),
+            terminal_user: None,
         },
     );
     let backend = Arc::new(backend);
@@ -654,6 +671,7 @@ async fn other_vendor_scan_omits_duplicate_of() {
         limits: backend.clone(),
         settlements: backend.clone(),
         atomic: backend.clone(),
+        origin_verify_secret: None,
     };
     let first = api.handle(signed("POST", "/v1/scans", &scan_body())).await;
     let original = serde_json::from_slice::<Value>(&first.body).unwrap()["payment_id"]
@@ -746,6 +764,7 @@ async fn vendor_key_cannot_submit_another_vendors_terminal() {
             enabled: true,
             vendor_id: Some("vendor-demo-b".into()),
             currency: "XXX".into(),
+            terminal_user: None,
         },
     );
     let backend = Arc::new(backend);
@@ -759,6 +778,7 @@ async fn vendor_key_cannot_submit_another_vendors_terminal() {
         limits: backend.clone(),
         settlements: backend.clone(),
         atomic: backend.clone(),
+        origin_verify_secret: None,
     };
     let body = unknown_terminal_body("TERM-DEMO-002");
     let ts = chrono::Utc::now().timestamp().to_string();
@@ -868,6 +888,7 @@ fn api_for(
         limits: backend.clone(),
         settlements: backend.clone(),
         atomic: backend,
+        origin_verify_secret: None,
     }
 }
 
@@ -1202,6 +1223,7 @@ async fn other_vendor_same_slip_does_not_reveal_payment_id() {
             enabled: true,
             vendor_id: Some("vendor-demo-b".into()),
             currency: "XXX".into(),
+            terminal_user: None,
         },
     );
     let backend = Arc::new(backend);
@@ -1264,6 +1286,7 @@ async fn rejected_scan_is_not_a_payment_on_check() {
         terminal_known: true,
         check_status: posmos_api::models::CheckStatus::Rejected,
         vendor_id: Some("vendor-demo-a".into()),
+        terminal_user: None,
         confirmed_at: None,
         callbacks_eligible: false,
         failure_reason: None,
@@ -1453,4 +1476,390 @@ async fn flat_hour_window_rejects_before_end_of_day_when_flag_is_off() {
     .await;
     assert_eq!(thursday_night["outcome"], "Rejected");
     assert_eq!(thursday_night["reason"], "receipt_too_old");
+}
+
+fn loaded_legacy_scan(payment_id: &str) -> posmos_api::models::ScanRecord {
+    posmos_api::models::ScanRecord {
+        dedup_key: format!("dedup-{payment_id}"),
+        internal_id: payment_id.into(),
+        terminal_id: "TERM-DEMO-001".into(),
+        amount_cents: 12550,
+        currency: "XXX".into(),
+        scanned_at: "2026-12-21T00:01:02Z".into(),
+        outcome: posmos_api::models::ScanOutcome::Done,
+        date_time: "2026-12-20T23:59:01".into(),
+        uti: "12345678-9012-4aaa-8000-000000000001".into(),
+        rrn: "123456789012".into(),
+        auth_code: "A1B2C3".into(),
+        response_code: "00".into(),
+        masked_pan_last4: None,
+        tsn: None,
+        profile_id: "emv-thermal-v1".into(),
+        video_object_key: None,
+        terminal_known: true,
+        check_status: posmos_api::models::CheckStatus::Loaded,
+        vendor_id: Some("vendor-demo-a".into()),
+        terminal_user: None,
+        confirmed_at: None,
+        callbacks_eligible: false,
+        failure_reason: None,
+        settled_amount_cents: None,
+        event_seq: 1,
+        review: false,
+        receipt_day: "2026-12-20".into(),
+        matched_row_id: None,
+        tolerant_match: false,
+        scanned_rrn: "123456789012".into(),
+        scanned_auth_code: "A1B2C3".into(),
+        settlement_rrn: None,
+        duplicate_of: None,
+        later_reading_json: None,
+    }
+}
+
+#[tokio::test]
+async fn check_returns_vendor_display_name_and_terminal_user_when_set() {
+    let mut backend = demo_backend();
+    backend
+        .terminals
+        .get_mut("TERM-DEMO-001")
+        .unwrap()
+        .terminal_user = Some("till-demo-1".into());
+    let backend = Arc::new(backend);
+    let api = api_for(backend.clone());
+    let scan = api.handle(signed("POST", "/v1/scans", &scan_body())).await;
+    let created: Value = serde_json::from_slice(&scan.body).unwrap();
+    let id = created["payment_id"].as_str().unwrap();
+    let stored = backend.stored_scan_by_id(id).unwrap();
+    assert_eq!(stored.terminal_user.as_deref(), Some("till-demo-1"));
+    let resp = api
+        .handle(check_req(&format!("/check/{id}"), "203.0.113.10"))
+        .await;
+    assert_eq!(resp.status, 200);
+    let v: Value = serde_json::from_slice(&resp.body).unwrap();
+    assert_eq!(v["vendor"], "Demo Vendor A");
+    assert_eq!(v["terminal_user"], "till-demo-1");
+    assert!(v.get("rrn").is_none());
+    assert!(v.get("auth_code").is_none());
+    assert!(v.get("uti").is_none());
+    assert!(v.get("video_object_key").is_none());
+}
+
+#[tokio::test]
+async fn check_falls_back_to_vendor_id_when_display_name_is_empty() {
+    let backend = demo_backend();
+    backend
+        .vendors
+        .lock()
+        .unwrap()
+        .get_mut("vendor-demo-a")
+        .unwrap()
+        .display_name = "   ".into();
+    let backend = Arc::new(backend);
+    let api = api_for(backend);
+    let scan = api.handle(signed("POST", "/v1/scans", &scan_body())).await;
+    let created: Value = serde_json::from_slice(&scan.body).unwrap();
+    let id = created["payment_id"].as_str().unwrap();
+    let resp = api
+        .handle(check_req(&format!("/check/{id}"), "203.0.113.10"))
+        .await;
+    let v: Value = serde_json::from_slice(&resp.body).unwrap();
+    assert_eq!(v["vendor"], "vendor-demo-a");
+    assert!(v.get("terminal_user").is_none());
+}
+
+#[tokio::test]
+async fn check_resolves_vendor_and_terminal_user_for_legacy_scan() {
+    let mut backend = demo_backend();
+    backend
+        .terminals
+        .get_mut("TERM-DEMO-001")
+        .unwrap()
+        .terminal_user = Some("till-demo-1".into());
+    let mut scan = loaded_legacy_scan("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee");
+    scan.vendor_id = None;
+    scan.terminal_user = None;
+    backend.insert_legacy_scan(scan);
+    let backend = Arc::new(backend);
+    let api = api_for(backend);
+    let resp = api
+        .handle(check_req(
+            "/check/aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+            "203.0.113.10",
+        ))
+        .await;
+    assert_eq!(resp.status, 200);
+    let v: Value = serde_json::from_slice(&resp.body).unwrap();
+    assert_eq!(v["vendor"], "Demo Vendor A");
+    assert_eq!(v["terminal_user"], "till-demo-1");
+}
+
+#[tokio::test]
+async fn check_returns_null_vendor_when_scan_has_no_vendor() {
+    let mut backend = demo_backend();
+    backend.flags.allow_unknown_terminals = true;
+    let backend = Arc::new(backend);
+    let api = api_for(backend);
+    let scan = api
+        .handle(signed(
+            "POST",
+            "/v1/scans",
+            &unknown_terminal_body("TERM-DEMO-099"),
+        ))
+        .await;
+    let created: Value = serde_json::from_slice(&scan.body).unwrap();
+    assert_eq!(created["outcome"], "Done");
+    let id = created["payment_id"].as_str().unwrap();
+    let resp = api
+        .handle(check_req(&format!("/check/{id}"), "203.0.113.10"))
+        .await;
+    assert_eq!(resp.status, 200);
+    let v: Value = serde_json::from_slice(&resp.body).unwrap();
+    assert!(v["vendor"].is_null());
+    assert!(v.get("terminal_user").is_none());
+}
+
+#[tokio::test]
+async fn check_cache_control_depends_on_status_and_errors() {
+    let (backend, api) = state();
+    let scan = api.handle(signed("POST", "/v1/scans", &scan_body())).await;
+    let created: Value = serde_json::from_slice(&scan.body).unwrap();
+    let id = created["payment_id"].as_str().unwrap().to_string();
+    let loaded = api
+        .handle(check_req(&format!("/check/{id}"), "203.0.113.10"))
+        .await;
+    assert_eq!(loaded.status, 200);
+    assert_eq!(cache_control(&loaded), "public, max-age=60");
+
+    let mut confirmed = loaded_legacy_scan("bbbbbbbb-bbbb-4ccc-8ddd-eeeeeeeeeeee");
+    confirmed.check_status = posmos_api::models::CheckStatus::Confirmed;
+    confirmed.confirmed_at = Some("2026-12-21T00:01:02Z".into());
+    backend.insert_legacy_scan(confirmed);
+    let confirmed_resp = api
+        .handle(check_req(
+            "/check/bbbbbbbb-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+            "203.0.113.11",
+        ))
+        .await;
+    assert_eq!(confirmed_resp.status, 200);
+    assert_eq!(cache_control(&confirmed_resp), "public, max-age=3600");
+
+    let mut failed = loaded_legacy_scan("cccccccc-bbbb-4ccc-8ddd-eeeeeeeeeeee");
+    failed.check_status = posmos_api::models::CheckStatus::Failed;
+    failed.failure_reason = Some("not_in_settlement".into());
+    backend.insert_legacy_scan(failed);
+    let failed_resp = api
+        .handle(check_req(
+            "/check/cccccccc-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+            "203.0.113.12",
+        ))
+        .await;
+    assert_eq!(failed_resp.status, 200);
+    assert_eq!(cache_control(&failed_resp), "public, max-age=3600");
+
+    let missing = api
+        .handle(check_req("/check/not-a-uuid", "198.51.100.60"))
+        .await;
+    assert_eq!(missing.status, 404);
+    assert_eq!(cache_control(&missing), "no-store");
+
+    for _ in 0..10 {
+        let miss = api
+            .handle(check_req("/check/not-a-uuid", "198.51.100.61"))
+            .await;
+        assert_eq!(miss.status, 404);
+        assert_eq!(cache_control(&miss), "no-store");
+    }
+    let blocked = api
+        .handle(check_req(&format!("/check/{id}"), "198.51.100.61"))
+        .await;
+    assert_eq!(blocked.status, 429);
+    assert_eq!(cache_control(&blocked), "no-store");
+
+    let scan_resp = api.handle(signed("POST", "/v1/scans", &scan_body())).await;
+    assert!(scan_resp
+        .headers
+        .iter()
+        .all(|(name, _)| name != "cache-control"));
+}
+
+const ORIGIN_VERIFY: &str = "demo-origin-verify-not-for-prod";
+
+#[allow(clippy::type_complexity)]
+fn state_with_origin_verify() -> (
+    Arc<MemoryBackend>,
+    ApiState<
+        MemoryBackend,
+        MemoryBackend,
+        MemoryBackend,
+        MemoryBackend,
+        MemoryBackend,
+        MemoryBackend,
+        MemoryBackend,
+        MemoryBackend,
+        MemoryBackend,
+    >,
+) {
+    let (backend, mut api) = state();
+    api.origin_verify_secret = Some(ORIGIN_VERIFY.into());
+    (backend, api)
+}
+
+fn check_req_cloudfront(path: &str, source_ip: &str, viewer: &str) -> ApiRequest {
+    let mut req = check_req(path, source_ip);
+    req.headers
+        .insert("cloudfront-viewer-address".into(), viewer.into());
+    req
+}
+
+fn check_req_verified_cloudfront(path: &str, source_ip: &str, viewer: &str) -> ApiRequest {
+    let mut req = check_req_cloudfront(path, source_ip, viewer);
+    req.headers
+        .insert("x-origin-verify".into(), ORIGIN_VERIFY.into());
+    req
+}
+
+#[tokio::test]
+async fn check_cloudfront_viewer_address_keys_ipv4_404_blocking() {
+    let (_b, api) = state_with_origin_verify();
+    let edge = "198.51.100.10";
+    for i in 0..10 {
+        let resp = api
+            .handle(check_req_verified_cloudfront(
+                "/check/not-a-uuid",
+                edge,
+                "203.0.113.10:46532",
+            ))
+            .await;
+        assert_eq!(resp.status, 404, "miss {i}");
+    }
+    let blocked = api
+        .handle(check_req_verified_cloudfront(
+            "/check/not-a-uuid",
+            edge,
+            "203.0.113.10:46532",
+        ))
+        .await;
+    assert_eq!(blocked.status, 429);
+    let other_viewer = api
+        .handle(check_req_verified_cloudfront(
+            "/check/not-a-uuid",
+            edge,
+            "203.0.113.20:46532",
+        ))
+        .await;
+    assert_eq!(other_viewer.status, 404);
+}
+
+#[tokio::test]
+async fn check_cloudfront_viewer_address_keys_ipv6_404_blocking() {
+    let (_b, api) = state_with_origin_verify();
+    let edge = "198.51.100.10";
+    for i in 0..10 {
+        let resp = api
+            .handle(check_req_verified_cloudfront(
+                "/check/not-a-uuid",
+                edge,
+                "[2001:db8:abcd:12::1]:46532",
+            ))
+            .await;
+        assert_eq!(resp.status, 404, "miss {i}");
+    }
+    let blocked = api
+        .handle(check_req_verified_cloudfront(
+            "/check/not-a-uuid",
+            edge,
+            "2001:db8:abcd:12::1:46532",
+        ))
+        .await;
+    assert_eq!(blocked.status, 429);
+    let other_viewer = api
+        .handle(check_req_verified_cloudfront(
+            "/check/not-a-uuid",
+            edge,
+            "[2001:db8:abcd:13::1]:46532",
+        ))
+        .await;
+    assert_eq!(other_viewer.status, 404);
+}
+
+#[tokio::test]
+async fn spoofed_cloudfront_header_without_secret_uses_source_ip() {
+    let (_b, api) = state();
+    let edge = "198.51.100.10";
+    for i in 0..10 {
+        let mut req = check_req_cloudfront("/check/not-a-uuid", edge, "203.0.113.10:46532");
+        req.headers
+            .insert("x-origin-verify".into(), ORIGIN_VERIFY.into());
+        let resp = api.handle(req).await;
+        assert_eq!(resp.status, 404, "miss {i}");
+    }
+    let blocked = api.handle(check_req("/check/not-a-uuid", edge)).await;
+    assert_eq!(blocked.status, 429);
+}
+
+#[tokio::test]
+async fn spoofed_cloudfront_header_with_bad_origin_verify_uses_source_ip() {
+    let (_b, api) = state_with_origin_verify();
+    let edge = "198.51.100.10";
+    for i in 0..10 {
+        let missing = api
+            .handle(check_req_cloudfront(
+                "/check/not-a-uuid",
+                edge,
+                "203.0.113.10:46532",
+            ))
+            .await;
+        assert_eq!(missing.status, 404, "miss {i}");
+    }
+    let mut wrong = check_req_cloudfront("/check/not-a-uuid", edge, "203.0.113.20:46532");
+    wrong
+        .headers
+        .insert("x-origin-verify".into(), "wrong-origin-verify".into());
+    let blocked = api.handle(wrong).await;
+    assert_eq!(blocked.status, 429);
+}
+
+fn allow_list_snapshot(cidrs: &[&str]) -> posmos_api::models::AllowListSnapshot {
+    posmos_api::models::AllowListSnapshot {
+        compiled_cidrs: cidrs.iter().map(|cidr| (*cidr).to_string()).collect(),
+        lists: Vec::new(),
+        hosts: Vec::new(),
+        updated_at: 1_800_000_000,
+        usable: true,
+    }
+}
+
+#[tokio::test]
+async fn check_cloudfront_viewer_address_honours_allow_list() {
+    let (backend, api) = state_with_origin_verify();
+    *backend.allow_list.lock().unwrap() =
+        allow_list_snapshot(&["203.0.113.10/32", "2001:db8::10/128"]);
+    let edge = "198.51.100.10";
+    for _ in 0..11 {
+        let ipv4 = api
+            .handle(check_req_verified_cloudfront(
+                "/check/not-a-uuid",
+                edge,
+                "203.0.113.10:46532",
+            ))
+            .await;
+        assert_eq!(ipv4.status, 404);
+        let ipv6 = api
+            .handle(check_req_verified_cloudfront(
+                "/check/not-a-uuid",
+                edge,
+                "[2001:db8::10]:46532",
+            ))
+            .await;
+        assert_eq!(ipv6.status, 404);
+    }
+    let blocked_edge = api.handle(check_req("/check/not-a-uuid", edge)).await;
+    assert_eq!(blocked_edge.status, 404);
+    for _ in 0..9 {
+        let miss = api.handle(check_req("/check/not-a-uuid", edge)).await;
+        assert_eq!(miss.status, 404);
+    }
+    let blocked = api.handle(check_req("/check/not-a-uuid", edge)).await;
+    assert_eq!(blocked.status, 429);
 }

@@ -4,9 +4,10 @@ use std::path::PathBuf;
 use aws_sdk_dynamodb::types::AttributeValue;
 use posmos_api::auth::sha256_hex;
 use posmos_api::vendor_admin::{
-    can_enable_another_key, generate_secret, hidden_secret, parse_max_age_update, parse_statuses,
-    refuse_takeover, validate_callback_url, validate_display_name, validate_secrets_differ,
-    validate_terminal_id, validate_vendor_id, write_secret_file,
+    can_enable_another_key, format_terminal_show_line, generate_secret, hidden_secret,
+    normalize_terminal_user, parse_max_age_update, parse_statuses, refuse_takeover,
+    validate_callback_url, validate_display_name, validate_secrets_differ, validate_terminal_id,
+    validate_vendor_id, write_secret_file,
 };
 
 #[tokio::main]
@@ -32,7 +33,9 @@ async fn run() -> Result<(), String> {
         "rotate-callback-secret" => rotate_callback_secret(&dynamo, &table, &args).await,
         "add-terminal" => set_terminal(&dynamo, &table, &args, false).await,
         "move-terminal" => set_terminal(&dynamo, &table, &args, true).await,
+        "set-terminal-user" => set_terminal_user(&dynamo, &table, &args).await,
         "remove-terminal" => remove_terminal(&dynamo, &table, &args).await,
+        "set-name" => set_name(&dynamo, &table, &args).await,
         "set-callback" => set_callback(&dynamo, &table, &args).await,
         "clear-callback" => clear_callback(&dynamo, &table, &args).await,
         "enable" => set_enabled(&dynamo, &table, &args, true).await,
@@ -47,7 +50,7 @@ async fn run() -> Result<(), String> {
 }
 
 fn usage() -> String {
-    "usage: posmos-vendor <create|rotate-key|revoke-key|rotate-callback-secret|add-terminal|move-terminal|remove-terminal|set-callback|clear-callback|set-max-age|enable|disable|show|list-review|settle-review> ...".into()
+    "usage: posmos-vendor <create|rotate-key|revoke-key|rotate-callback-secret|add-terminal|move-terminal|set-terminal-user|remove-terminal|set-name|set-callback|clear-callback|set-max-age|enable|disable|show|list-review|settle-review> ...".into()
 }
 
 async fn list_review() -> Result<(), String> {
@@ -136,6 +139,7 @@ async fn create(
     let out = PathBuf::from(flag(args, "--secret-file").ok_or("--secret-file is required")?);
     validate_vendor_id(&vendor_id).map_err(err)?;
     validate_display_name(&name).map_err(err)?;
+    let name = name.trim().to_string();
     let token = generate_secret();
     let hmac = generate_secret();
     let key_id = "key-1".to_string();
@@ -235,21 +239,108 @@ async fn set_terminal(
     if get_vendor(dynamo, table, &vendor_id).await?.is_none() {
         return Err("vendor not found".into());
     }
-    let current = get_terminal_owner(dynamo, table, &terminal_id).await?;
+    let current = get_terminal(dynamo, table, &terminal_id).await?;
     let _ = moving;
-    refuse_takeover(current.as_deref(), &vendor_id, has_flag(args, "--force")).map_err(err)?;
-    dynamo
+    refuse_takeover(
+        current.as_ref().and_then(|t| t.vendor_id.as_deref()),
+        &vendor_id,
+        has_flag(args, "--force"),
+    )
+    .map_err(err)?;
+    let terminal_user = match flag(args, "--terminal-user") {
+        Some(raw) => normalize_terminal_user(&raw).map_err(err)?,
+        None => current.and_then(|t| t.terminal_user),
+    };
+    let mut put = dynamo
         .put_item()
         .table_name(table)
         .item("pk", AttributeValue::S(format!("TERMINAL#{terminal_id}")))
         .item("sk", AttributeValue::S("META".into()))
         .item("enabled", AttributeValue::Bool(true))
         .item("vendor_id", AttributeValue::S(vendor_id.clone()))
-        .item("currency", AttributeValue::S(currency))
-        .send()
+        .item("currency", AttributeValue::S(currency));
+    if let Some(user) = &terminal_user {
+        put = put.item("terminal_user", AttributeValue::S(user.clone()));
+    }
+    put.send()
         .await
         .map_err(|_| "could not write terminal".to_string())?;
     println!("terminal {terminal_id} assigned to {vendor_id}");
+    Ok(())
+}
+
+async fn set_terminal_user(
+    dynamo: &aws_sdk_dynamodb::Client,
+    table: &str,
+    args: &[String],
+) -> Result<(), String> {
+    let terminal_id = flag(args, "--terminal").ok_or("--terminal is required")?;
+    validate_terminal_id(&terminal_id).map_err(err)?;
+    if get_terminal(dynamo, table, &terminal_id).await?.is_none() {
+        return Err("terminal not found".into());
+    }
+    let clear = has_flag(args, "--clear");
+    let user_flag = flag(args, "--user");
+    if clear && user_flag.is_some() {
+        return Err("--clear cannot be combined with --user".into());
+    }
+    let terminal_user = if clear {
+        None
+    } else {
+        let raw = user_flag.ok_or("--user is required")?;
+        normalize_terminal_user(&raw).map_err(err)?
+    };
+    if let Some(user) = terminal_user {
+        dynamo
+            .update_item()
+            .table_name(table)
+            .key("pk", AttributeValue::S(format!("TERMINAL#{terminal_id}")))
+            .key("sk", AttributeValue::S("META".into()))
+            .update_expression("SET terminal_user = :u")
+            .expression_attribute_values(":u", AttributeValue::S(user.clone()))
+            .send()
+            .await
+            .map_err(|_| "could not set terminal user".to_string())?;
+        println!("terminal {terminal_id} terminal_user={user}");
+    } else {
+        dynamo
+            .update_item()
+            .table_name(table)
+            .key("pk", AttributeValue::S(format!("TERMINAL#{terminal_id}")))
+            .key("sk", AttributeValue::S("META".into()))
+            .update_expression("REMOVE terminal_user")
+            .send()
+            .await
+            .map_err(|_| "could not clear terminal user".to_string())?;
+        println!("terminal {terminal_id} terminal_user cleared");
+    }
+    Ok(())
+}
+
+async fn set_name(
+    dynamo: &aws_sdk_dynamodb::Client,
+    table: &str,
+    args: &[String],
+) -> Result<(), String> {
+    let vendor_id = flag(args, "--id").ok_or("--id is required")?;
+    let name = flag(args, "--name").ok_or("--name is required")?;
+    validate_vendor_id(&vendor_id).map_err(err)?;
+    validate_display_name(&name).map_err(err)?;
+    if get_vendor(dynamo, table, &vendor_id).await?.is_none() {
+        return Err("vendor not found".into());
+    }
+    let name = name.trim().to_string();
+    dynamo
+        .update_item()
+        .table_name(table)
+        .key("pk", AttributeValue::S(format!("VENDOR#{vendor_id}")))
+        .key("sk", AttributeValue::S("META".into()))
+        .update_expression("SET display_name = :n")
+        .expression_attribute_values(":n", AttributeValue::S(name.clone()))
+        .send()
+        .await
+        .map_err(|_| "could not set display name".to_string())?;
+    println!("display_name set for {vendor_id}");
     Ok(())
 }
 
@@ -395,6 +486,17 @@ async fn show(
             hidden_secret(true)
         );
     }
+    for terminal in list_terminals(dynamo, table, &vendor_id).await? {
+        println!(
+            "{}",
+            format_terminal_show_line(
+                &terminal.terminal_id,
+                terminal.enabled,
+                &terminal.currency,
+                terminal.terminal_user.as_deref(),
+            )
+        );
+    }
     Ok(())
 }
 
@@ -453,11 +555,48 @@ async fn get_vendor(
     }))
 }
 
-async fn get_terminal_owner(
+struct TerminalView {
+    terminal_id: String,
+    enabled: bool,
+    vendor_id: Option<String>,
+    currency: String,
+    terminal_user: Option<String>,
+}
+
+fn terminal_view_from_item(
+    terminal_id: &str,
+    item: &std::collections::HashMap<String, AttributeValue>,
+) -> TerminalView {
+    TerminalView {
+        terminal_id: terminal_id.to_string(),
+        enabled: item
+            .get("enabled")
+            .and_then(|v| v.as_bool().ok())
+            .copied()
+            .unwrap_or(false),
+        vendor_id: item
+            .get("vendor_id")
+            .and_then(|v| v.as_s().ok())
+            .cloned()
+            .filter(|s| !s.is_empty()),
+        currency: item
+            .get("currency")
+            .and_then(|v| v.as_s().ok())
+            .cloned()
+            .unwrap_or_else(|| "XXX".into()),
+        terminal_user: item
+            .get("terminal_user")
+            .and_then(|v| v.as_s().ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+    }
+}
+
+async fn get_terminal(
     dynamo: &aws_sdk_dynamodb::Client,
     table: &str,
     terminal_id: &str,
-) -> Result<Option<String>, String> {
+) -> Result<Option<TerminalView>, String> {
     let out = dynamo
         .get_item()
         .table_name(table)
@@ -466,12 +605,45 @@ async fn get_terminal_owner(
         .send()
         .await
         .map_err(|_| "read failed".to_string())?;
-    Ok(out.item.and_then(|item| {
-        item.get("vendor_id")
-            .and_then(|v| v.as_s().ok())
-            .cloned()
-            .filter(|s| !s.is_empty())
-    }))
+    Ok(out
+        .item
+        .map(|item| terminal_view_from_item(terminal_id, &item)))
+}
+
+async fn list_terminals(
+    dynamo: &aws_sdk_dynamodb::Client,
+    table: &str,
+    vendor_id: &str,
+) -> Result<Vec<TerminalView>, String> {
+    let mut terminals = Vec::new();
+    let mut start = None;
+    loop {
+        let out = dynamo
+            .scan()
+            .table_name(table)
+            .filter_expression("begins_with(pk, :prefix) AND vendor_id = :vendor")
+            .expression_attribute_values(":prefix", AttributeValue::S("TERMINAL#".into()))
+            .expression_attribute_values(":vendor", AttributeValue::S(vendor_id.to_string()))
+            .set_exclusive_start_key(start)
+            .send()
+            .await
+            .map_err(|_| "read failed".to_string())?;
+        for item in out.items.unwrap_or_default() {
+            let Some(pk) = item.get("pk").and_then(|v| v.as_s().ok()) else {
+                continue;
+            };
+            let Some(terminal_id) = pk.strip_prefix("TERMINAL#") else {
+                continue;
+            };
+            terminals.push(terminal_view_from_item(terminal_id, &item));
+        }
+        start = out.last_evaluated_key;
+        if start.is_none() {
+            break;
+        }
+    }
+    terminals.sort_by(|a, b| a.terminal_id.cmp(&b.terminal_id));
+    Ok(terminals)
 }
 
 async fn list_keys(
