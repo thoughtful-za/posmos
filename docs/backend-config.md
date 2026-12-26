@@ -90,10 +90,25 @@ vendor_id = vendor-demo-a
 display_name = Demo Vendor A
 enabled = true
 max_receipt_age_hours = 24
+receipt_age_until_end_of_day = false
 callback_url = https://callbacks.example.invalid/posmos
 callback_secret = <callback signing secret>
 callback_statuses = loaded, confirmed, failed
 ```
+
+`receipt_age_until_end_of_day` is optional and defaults to `false` when the
+attribute is absent. With the default, a vendor uses the same flat-hour SAST
+window as `max_receipt_age_hours`. When it is `true`, a receipt stays valid
+through `23:59:59+02:00` on the SAST calendar day that is
+`max_receipt_age_hours` after the slip time. A 72 hour limit therefore keeps
+a Monday receipt valid through Thursday `23:59:59` SAST and rejects it from
+Friday `00:00:00` SAST. Receipts more than two hours in the future are still
+rejected.
+
+Set or clear the flag with `posmos-vendor set-max-age`. `--until-end-of-day`
+stores `true`. `--exact-hours` removes the attribute so the vendor returns to
+flat-hour aging. `--clear` removes both `max_receipt_age_hours` and
+`receipt_age_until_end_of_day`. `show` prints both values.
 
 `callback_url` is optional. With no URL the vendor can still submit scans and
 read `/check`. Deliveries are `not_required`. Adding a URL later affects new
@@ -163,6 +178,9 @@ CONFIG_TABLE=posmos-config-demo cargo run -p posmos-api --bin posmos-vendor -- \
 
 CONFIG_TABLE=posmos-config-demo cargo run -p posmos-api --bin posmos-vendor -- \
   add-terminal --id vendor-demo-a --terminal TERM-DEMO-001 --currency XXX
+
+CONFIG_TABLE=posmos-config-demo cargo run -p posmos-api --bin posmos-vendor -- \
+  set-max-age --id vendor-demo-a --hours 72 --until-end-of-day
 
 CONFIG_TABLE=posmos-config-demo cargo run -p posmos-api --bin posmos-vendor -- \
   show --id vendor-demo-a
@@ -286,7 +304,8 @@ and is not implemented.
 `GET /check/{payment_id}` needs no login. The body contains only
 `payment_id`, `status`, `amount`, `currency`, `terminal_id`, `paid_at`,
 `scanned_at`, `confirmed_at`, `failure_reason` when failed, `event_seq`, and
-`delivery`. Status is `loaded`, `confirmed`, `failed`, or `rejected`.
+`delivery`. Status is `loaded`, `confirmed`, or `failed`. Rejected scans
+return 404 on `/check`.
 `settled_amount_cents` and `duplicate_of` are never returned here.
 
 If the miss counter store is unavailable, `/check` returns 503 and does not
@@ -312,7 +331,7 @@ response include `settled_amount_cents`. `/check` does not.
 
 Every callback includes `event_seq`, which increases when the payment status
 or failure reason changes. Order is not guaranteed. Treat
-`payment_id` + `status` + `failure_reason` as the duplicate key, and keep the
+`payment_id` + `event_seq` as the duplicate key, and keep the
 event with the highest `event_seq`. If a queued callback has been overtaken
 by a newer status or reason, the worker skips sending it. The receiver can
 still end on the current state from the later callback or from the

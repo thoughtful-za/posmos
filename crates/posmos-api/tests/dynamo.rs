@@ -1,11 +1,11 @@
 use aws_sdk_dynamodb::config::{Credentials, Region};
-use posmos_api::aws::{AwsDeliveryStore, AwsScanStore, AwsSettlementStore};
+use posmos_api::aws::{AwsConfigStore, AwsDeliveryStore, AwsScanStore, AwsSettlementStore};
 use posmos_api::dynamo_local::{create_tables, table_name};
 use posmos_api::models::{
     CheckStatus, DeliveryRecord, DeliveryState, ScanOutcome, ScanRecord, SettlementRow,
 };
-use posmos_api::schema::{DELIVERIES_TABLE, SCANS_TABLE, SETTLEMENT_TABLE};
-use posmos_api::store::{DeliveryStore, ScanStore, SettlementStore};
+use posmos_api::schema::{CONFIG_TABLE, DELIVERIES_TABLE, SCANS_TABLE, SETTLEMENT_TABLE};
+use posmos_api::store::{ConfigStore, DeliveryStore, ScanStore, SettlementStore};
 
 async fn client() -> aws_sdk_dynamodb::Client {
     let endpoint = std::env::var("DYNAMODB_ENDPOINT")
@@ -185,4 +185,83 @@ async fn dynamo_legacy_scan_without_event_seq_can_be_updated() {
         scans.get_by_dedup("legacy-1").await.unwrap().check_status,
         CheckStatus::Confirmed
     );
+}
+
+#[tokio::test]
+async fn dynamo_vendor_end_of_day_flag_round_trips_and_defaults_false() {
+    let client = client().await;
+    let prefix = format!("v{}", uuid::Uuid::new_v4().simple());
+    create_tables(&client, &prefix).await.unwrap();
+    let table = table_name(&prefix, CONFIG_TABLE);
+    client
+        .put_item()
+        .table_name(&table)
+        .item(
+            "pk",
+            aws_sdk_dynamodb::types::AttributeValue::S("VENDOR#vendor-demo-a".into()),
+        )
+        .item(
+            "sk",
+            aws_sdk_dynamodb::types::AttributeValue::S("META".into()),
+        )
+        .item(
+            "vendor_id",
+            aws_sdk_dynamodb::types::AttributeValue::S("vendor-demo-a".into()),
+        )
+        .item(
+            "display_name",
+            aws_sdk_dynamodb::types::AttributeValue::S("Demo Vendor A".into()),
+        )
+        .item(
+            "enabled",
+            aws_sdk_dynamodb::types::AttributeValue::Bool(true),
+        )
+        .item(
+            "max_receipt_age_hours",
+            aws_sdk_dynamodb::types::AttributeValue::N("72".into()),
+        )
+        .send()
+        .await
+        .unwrap();
+    let config = AwsConfigStore::new(client.clone(), table.clone());
+    let missing = config.vendor("vendor-demo-a").await.unwrap();
+    assert_eq!(missing.max_receipt_age_hours, Some(72));
+    assert!(!missing.receipt_age_until_end_of_day);
+
+    client
+        .update_item()
+        .table_name(&table)
+        .key(
+            "pk",
+            aws_sdk_dynamodb::types::AttributeValue::S("VENDOR#vendor-demo-a".into()),
+        )
+        .key(
+            "sk",
+            aws_sdk_dynamodb::types::AttributeValue::S("META".into()),
+        )
+        .update_expression("SET receipt_age_until_end_of_day = :e")
+        .expression_attribute_values(":e", aws_sdk_dynamodb::types::AttributeValue::Bool(true))
+        .send()
+        .await
+        .unwrap();
+    let enabled = config.vendor("vendor-demo-a").await.unwrap();
+    assert!(enabled.receipt_age_until_end_of_day);
+
+    client
+        .update_item()
+        .table_name(&table)
+        .key(
+            "pk",
+            aws_sdk_dynamodb::types::AttributeValue::S("VENDOR#vendor-demo-a".into()),
+        )
+        .key(
+            "sk",
+            aws_sdk_dynamodb::types::AttributeValue::S("META".into()),
+        )
+        .update_expression("REMOVE receipt_age_until_end_of_day")
+        .send()
+        .await
+        .unwrap();
+    let cleared = config.vendor("vendor-demo-a").await.unwrap();
+    assert!(!cleared.receipt_age_until_end_of_day);
 }

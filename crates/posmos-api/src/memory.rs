@@ -57,6 +57,7 @@ impl MemoryBackend {
                 display_name: "Demo Vendor A".to_string(),
                 enabled: true,
                 max_receipt_age_hours: None,
+                receipt_age_until_end_of_day: false,
                 callback_url: Some("https://callbacks.example.invalid/posmos".to_string()),
                 callback_secret: Some("demo-callback-secret-not-for-prod".to_string()),
                 callback_statuses: Vec::new(),

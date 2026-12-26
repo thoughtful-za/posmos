@@ -201,7 +201,7 @@ within 20 seconds is retried with increasing gaps (about 1 to 15 minutes)
 for 24 hours from the first attempt, then the delivery is marked failed.
 Order is not guaranteed, and a queued callback that a newer status or reason
 has overtaken is not sent. Receivers must treat
-`payment_id` + `status` + `failure_reason` as the duplicate key and keep the
+`payment_id` + `event_seq` as the duplicate key and keep the
 event with the highest `event_seq`.
 
 ## Self-hosting

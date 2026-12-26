@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use chrono::TimeZone;
 use posmos_api::auth::sign_request;
 use posmos_api::handler::{ApiRequest, ApiState};
 use posmos_api::memory::MemoryBackend;
@@ -627,6 +628,7 @@ async fn other_vendor_scan_omits_duplicate_of() {
             display_name: "Demo Vendor B".into(),
             enabled: true,
             max_receipt_age_hours: None,
+            receipt_age_until_end_of_day: false,
             callback_url: None,
             callback_secret: None,
             callback_statuses: vec![],
@@ -731,6 +733,7 @@ async fn vendor_key_cannot_submit_another_vendors_terminal() {
             display_name: "Demo Vendor B".into(),
             enabled: true,
             max_receipt_age_hours: None,
+            receipt_age_until_end_of_day: false,
             callback_url: None,
             callback_secret: None,
             callback_statuses: vec![],
@@ -1186,6 +1189,7 @@ async fn other_vendor_same_slip_does_not_reveal_payment_id() {
             display_name: "Demo Vendor B".into(),
             enabled: true,
             max_receipt_age_hours: None,
+            receipt_age_until_end_of_day: false,
             callback_url: None,
             callback_secret: None,
             callback_statuses: vec![],
@@ -1306,4 +1310,147 @@ async fn existing_open_client_still_submits() {
         serde_json::from_slice::<Value>(&scan.body).unwrap()["outcome"],
         "Done"
     );
+}
+
+fn sast_unix(date_time: &str) -> i64 {
+    let naive = chrono::NaiveDateTime::parse_from_str(date_time, "%Y-%m-%dT%H:%M:%S").unwrap();
+    let offset = chrono::FixedOffset::east_opt(2 * 3600).unwrap();
+    offset.from_local_datetime(&naive).unwrap().timestamp()
+}
+
+fn signed_at(method: &str, path: &str, body: &[u8], now_unix: i64) -> ApiRequest {
+    let ts = now_unix.to_string();
+    let sig = sign_request(HMAC, &ts, method, path, body);
+    let mut headers = HashMap::new();
+    headers.insert("authorization".into(), format!("Bearer {TOKEN}"));
+    headers.insert("x-posmos-timestamp".into(), ts);
+    headers.insert("x-posmos-signature".into(), sig);
+    ApiRequest {
+        method: method.into(),
+        path: path.into(),
+        headers,
+        body: body.to_vec(),
+        now_unix,
+        source_ip: Some("203.0.113.10".into()),
+    }
+}
+
+fn scan_body_at(date_time: &str, rrn: &str) -> Vec<u8> {
+    let mut receipt = parse_receipt(&synthetic_receipt()).unwrap();
+    receipt.date_time = date_time.to_string();
+    receipt.rrn = rrn.to_string();
+    receipt.dedup_key = posmos_core::compute_dedup_key(&receipt);
+    serde_json::to_vec(&serde_json::json!({
+        "date_time": receipt.date_time,
+        "terminal_id": receipt.terminal_id,
+        "uti": receipt.uti,
+        "rrn": receipt.rrn,
+        "auth_code": receipt.auth_code,
+        "response_code": receipt.response_code,
+        "total_amount_cents": receipt.total_amount_cents,
+        "masked_pan_last4": receipt.masked_pan_last4,
+        "tsn": receipt.tsn,
+        "dedup_key": receipt.dedup_key,
+        "profile_id": receipt.profile_id,
+        "video_content_type": "video/mp4",
+        "video_content_length": 1024
+    }))
+    .unwrap()
+}
+
+fn backend_with_age(hours: u32, until_end_of_day: bool) -> MemoryBackend {
+    let mut backend = demo_backend();
+    backend.flags.max_receipt_age_hours = 1;
+    let mut vendors = backend.vendors.lock().unwrap();
+    let vendor = vendors.get_mut("vendor-demo-a").unwrap();
+    vendor.max_receipt_age_hours = Some(hours);
+    vendor.receipt_age_until_end_of_day = until_end_of_day;
+    drop(vendors);
+    backend
+}
+
+async fn scan_outcome_at(
+    hours: u32,
+    until_end_of_day: bool,
+    receipt_time: &str,
+    now: &str,
+    rrn: &str,
+) -> Value {
+    let backend = Arc::new(backend_with_age(hours, until_end_of_day));
+    let api = api_for(backend);
+    let body = scan_body_at(receipt_time, rrn);
+    let resp = api
+        .handle(signed_at("POST", "/v1/scans", &body, sast_unix(now)))
+        .await;
+    serde_json::from_slice(&resp.body).unwrap()
+}
+
+#[tokio::test]
+async fn end_of_day_accepts_monday_receipts_until_thursday_midnight() {
+    for (receipt, rrn) in [
+        ("2026-11-02T00:00:00", "123456789101"),
+        ("2026-11-02T09:00:00", "123456789102"),
+        ("2026-11-02T23:55:00", "123456789103"),
+    ] {
+        let accepted = scan_outcome_at(72, true, receipt, "2026-11-05T23:59:59", rrn).await;
+        assert_eq!(accepted["outcome"], "Done", "{receipt}");
+        let rejected_rrn = match rrn {
+            "123456789101" => "123456789201",
+            "123456789102" => "123456789202",
+            _ => "123456789203",
+        };
+        let rejected =
+            scan_outcome_at(72, true, receipt, "2026-11-06T00:00:00", rejected_rrn).await;
+        assert_eq!(rejected["outcome"], "Rejected", "{receipt}");
+        assert_eq!(rejected["reason"], "receipt_too_old", "{receipt}");
+    }
+}
+
+#[tokio::test]
+async fn end_of_day_still_rejects_receipts_more_than_two_hours_ahead() {
+    let rejected = scan_outcome_at(
+        72,
+        true,
+        "2026-11-02T15:00:01",
+        "2026-11-02T12:00:00",
+        "123456789104",
+    )
+    .await;
+    assert_eq!(rejected["outcome"], "Rejected");
+    assert_eq!(rejected["reason"], "receipt_too_old");
+}
+
+#[tokio::test]
+async fn flat_hour_window_rejects_before_end_of_day_when_flag_is_off() {
+    let still_valid = scan_outcome_at(
+        72,
+        false,
+        "2026-11-02T09:00:00",
+        "2026-11-05T09:30:00",
+        "123456789105",
+    )
+    .await;
+    assert_eq!(still_valid["outcome"], "Done");
+
+    let expired = scan_outcome_at(
+        72,
+        false,
+        "2026-11-02T09:00:00",
+        "2026-11-05T10:00:00",
+        "123456789106",
+    )
+    .await;
+    assert_eq!(expired["outcome"], "Rejected");
+    assert_eq!(expired["reason"], "receipt_too_old");
+
+    let thursday_night = scan_outcome_at(
+        72,
+        false,
+        "2026-11-02T09:00:00",
+        "2026-11-05T23:59:59",
+        "123456789107",
+    )
+    .await;
+    assert_eq!(thursday_night["outcome"], "Rejected");
+    assert_eq!(thursday_night["reason"], "receipt_too_old");
 }

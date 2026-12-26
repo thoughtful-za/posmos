@@ -277,6 +277,10 @@ pub struct VendorRecord {
     pub display_name: String,
     pub enabled: bool,
     pub max_receipt_age_hours: Option<u32>,
+    /// When true, a receipt stays valid through 23:59:59 SAST on the
+    /// calendar day that is `max_receipt_age_hours` after the slip time.
+    /// Absent DynamoDB attributes deserialize as false.
+    pub receipt_age_until_end_of_day: bool,
     pub callback_url: Option<String>,
     pub callback_secret: Option<String>,
     pub callback_statuses: Vec<PaymentStatus>,
